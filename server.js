@@ -1314,9 +1314,7 @@ async function requireAuth(req, res, next) {
             const required = permissionForRequest(req);
             if (!required) return res.status(403).json({ error: 'Permission denied: no permission mapping exists for this endpoint' });
             const permissions = user.permissions && typeof user.permissions === "object" ? user.permissions : {};
-            const hasRequestedPermission = restoreRequest
-                ? true
-                : required === "orders.cancel"
+            const hasRequestedPermission = required === "orders.cancel"
                 ? ["orders.edit_open", "orders.edit", "orders.cancel_closed"].some(key => permissions[key] === true)
                 : required === "qr_service_requests.view"
                     ? ["orders.view", "tables.view", "kitchen.view", "new_order.view", "dashboard.view"].some(key => permissions[key] === true)
