@@ -1,0 +1,52 @@
+// Deployed as an isolated Production Worker with all write gates off. Do not route
+// Vercel POS traffic here until the final scoped 1/18 import and cutover checks pass.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "slash-pos-full-d1-prod",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-24",
+  "workers_dev": true,
+  "vars": {
+    "STAGING_BUSINESS_IDS": "1,18",
+    "D1_STAGING_ORDER_WRITES_ENABLED": "true",
+    "D1_STAGING_PUBLIC_QR_ORDER_WRITES_ENABLED": "true",
+    "D1_STAGING_PAYMENT_WRITES_ENABLED": "true",
+    "D1_PUBLIC_REGISTRATION_ENABLED": "true",
+    "D1_WORKER_MODE": "production"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "cafe-pos-full-prod",
+      "database_id": "7339bfc7-3c63-4d72-a3fa-3003c90fabb6"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "MENU_IMAGES",
+      "bucket_name": "cafe-menu-items"
+    },
+    {
+      "binding": "CATEGORY_IMAGES",
+      "bucket_name": "cafe-category-images"
+    },
+    {
+      "binding": "LOGOS",
+      "bucket_name": "cafe-logos"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ORDER_COORDINATOR",
+        "class_name": "OrderCoordinator"
+      }
+    ]
+  },
+  "exports": {
+    "OrderCoordinator": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    }
+  }
+}

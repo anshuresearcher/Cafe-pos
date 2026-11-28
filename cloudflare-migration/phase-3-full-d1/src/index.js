@@ -1,6 +1,6 @@
 // The variants query binds one business ID plus one ID per menu item. D1
 // permits at most 100 bound parameters per query, so cap pages at 99 items.
-import { cancelOrder, createOpenOrder, markOrderPrinted, updateOpenOrder } from "./orders.js";
+import { cancelOrder, createOpenOrder, markOrderPrinted, restoreCancelledOrder, updateOpenOrder } from "./orders.js";
 import { settleOrder } from "./settlement.js";
 import { buildKotStatements, createKotForOrder } from "./kot.js";
 import { handleDashboardStats, handleReports } from "./reports.js";
@@ -137,16 +137,23 @@ function decodeBase64UrlJson(value) {
 }
 
 async function verifyBridgeToken(request, env) {
+  const isSystemSupportAuth = new URL(request.url).pathname.startsWith("/v1/auth/system-support/");
+  const reject = (reason) => {
+    if (isSystemSupportAuth) console.warn("D1 system-support bridge token rejected", { reason });
+    return null;
+  };
   const secret = String(env.D1_STAGING_BRIDGE_SECRET || "");
   const token = String(request.headers.get("X-D1-Bridge-Token") || "");
-  if (secret.length < 32 || token.length > 4096) return null;
+  if (secret.length < 32) return reject("worker_secret_missing_or_too_short");
+  if (!token) return reject("bridge_token_missing");
+  if (token.length > 4096) return reject("bridge_token_too_large");
   const parts = token.split(".");
-  if (parts.length !== 3) return null;
+  if (parts.length !== 3) return reject("jwt_parts_invalid");
 
   try {
     const header = decodeBase64UrlJson(parts[0]);
     const claims = decodeBase64UrlJson(parts[1]);
-    if (header.alg !== "HS256" || header.typ !== "JWT") return null;
+    if (header.alg !== "HS256" || header.typ !== "JWT") return reject("jwt_header_invalid");
 
     const encoder = new TextEncoder();
     const key = await crypto.subtle.importKey(
@@ -162,20 +169,20 @@ async function verifyBridgeToken(request, env) {
       decodeBase64Url(parts[2]),
       encoder.encode(`${parts[0]}.${parts[1]}`),
     );
-    if (!signatureValid) return null;
+    if (!signatureValid) return reject("signature_invalid");
 
     const now = Math.floor(Date.now() / 1000);
-    if (claims.iss !== "slash-pos-api" || claims.aud !== "slash-pos-d1-staging") return null;
+    if (claims.iss !== "slash-pos-api" || claims.aud !== "slash-pos-d1-staging") return reject("issuer_or_audience_invalid");
     const isAuthService = claims.sub === 0 && AUTH_SERVICE_SCOPES.has(String(claims.scope || ""));
     const isPublicAuthService = isAuthService && String(claims.scope || "").startsWith("auth.public.");
-    if (!Number.isSafeInteger(claims.sub) || (claims.sub <= 0 && !isAuthService)) return null;
-    if (!Number.isSafeInteger(claims.business_id) || (claims.business_id <= 0 && !(isPublicAuthService && claims.business_id === 0))) return null;
-    if (!Number.isSafeInteger(claims.iat) || !Number.isSafeInteger(claims.exp)) return null;
-    if (claims.iat > now + 10 || claims.exp <= now || claims.exp <= claims.iat || claims.exp - claims.iat > 120) return null;
-    if (typeof claims.scope !== "string") return null;
+    if (!Number.isSafeInteger(claims.sub) || (claims.sub <= 0 && !isAuthService)) return reject("subject_or_service_scope_invalid");
+    if (!Number.isSafeInteger(claims.business_id) || (claims.business_id <= 0 && !(isPublicAuthService && claims.business_id === 0))) return reject("business_id_invalid");
+    if (!Number.isSafeInteger(claims.iat) || !Number.isSafeInteger(claims.exp)) return reject("time_claims_invalid");
+    if (claims.iat > now + 10 || claims.exp <= now || claims.exp <= claims.iat || claims.exp - claims.iat > 120) return reject("token_time_window_invalid");
+    if (typeof claims.scope !== "string") return reject("scope_invalid");
     return claims;
   } catch {
-    return null;
+    return reject("token_decode_or_verification_error");
   }
 }
 
@@ -359,6 +366,13 @@ const R2_IMAGE_BUCKET_NAMES = Object.freeze({
 });
 const R2_IMAGE_TYPES = Object.freeze({ jpg: "image/jpeg", png: "image/png", webp: "image/webp" });
 
+function r2ImageBucket(env, entity) {
+  if (entity === "logo") return env.LOGOS;
+  if (entity === "category") return env.CATEGORY_IMAGES || env.IMAGES;
+  if (entity === "item") return env.MENU_IMAGES || env.IMAGES;
+  return null;
+}
+
 function r2ImageObjectKey(entity, businessId, targetId, filename) {
   return `pilot/business-${businessId}/${R2_IMAGE_BUCKET_NAMES[entity]}/${businessId}/${entity === "logo" ? "logo" : targetId}/${filename}`;
 }
@@ -373,14 +387,14 @@ function matchesImageBytes(bytes, mimeType) {
 }
 
 async function serveR2Image(request, env, match) {
-  if (!env.IMAGES || !env.LOGOS) return json({ error: "Cloudflare image storage is not configured" }, 503);
   const [, entity, rawBusinessId, rawTargetId, filename] = match;
+  const bucket = r2ImageBucket(env, entity);
+  if (!bucket) return json({ error: "Cloudflare image storage is not configured" }, 503);
   const businessId = Number(rawBusinessId);
   const targetId = Number(rawTargetId);
   if (!Number.isSafeInteger(businessId) || businessId <= 0 || !Number.isSafeInteger(targetId) || targetId <= 0
       || (entity === "logo" && targetId !== businessId) || !/^[a-f0-9-]{36}\.(?:jpg|png|webp)$/i.test(filename)
       || !(await isBusinessEnabled(env, businessId))) return json({ error: "Image not found" }, 404);
-  const bucket = entity === "logo" ? env.LOGOS : env.IMAGES;
   const object = await bucket.get(r2ImageObjectKey(entity, businessId, targetId, filename));
   if (!object) return json({ error: "Image not found" }, 404);
   const headers = new Headers({
@@ -395,9 +409,10 @@ async function serveR2Image(request, env, match) {
 }
 
 async function handleR2ImageWrite(request, env, claims, directKeyAuthorized, url, match) {
-  if (!env.IMAGES || !env.LOGOS) return json({ error: "Cloudflare image storage is not configured" }, 503);
   if (!["PUT", "DELETE"].includes(request.method)) return json({ error: "Method not allowed" }, 405, { Allow: "PUT, DELETE" });
   const [, entity, rawTargetId, filename] = match;
+  const bucket = r2ImageBucket(env, entity);
+  if (!bucket) return json({ error: "Cloudflare image storage is not configured" }, 503);
   const targetId = Number(rawTargetId);
   const businessId = Number(url.searchParams.get("business_id"));
   const expectedScope = entity === "logo" ? "settings.edit" : "menu.edit";
@@ -421,7 +436,6 @@ async function handleR2ImageWrite(request, env, claims, directKeyAuthorized, url
   const owner = await env.DB.prepare(`SELECT id FROM ${entityTable} WHERE id = ?${entity === "logo" ? "" : " AND business_id = ?"} LIMIT 1`)
     .bind(...(entity === "logo" ? [targetId] : [targetId, businessId])).first();
   if (!owner) return json({ error: "The image target was not found for this café" }, 404);
-  const bucket = entity === "logo" ? env.LOGOS : env.IMAGES;
   const objectKey = r2ImageObjectKey(entity, businessId, targetId, filename);
   const imageUrl = `${url.origin}/images/${entity}/${businessId}/${targetId}/${filename}`;
 
@@ -2643,7 +2657,7 @@ async function handle(request, env) {
   if (request.method === "GET" && path === "/health") {
     return json({
       ok: true,
-      mode: "D1 staging",
+      mode: String(env.D1_WORKER_MODE || "staging").toLowerCase() === "production" ? "D1 production" : "D1 staging",
       orderWritePilot: String(env.D1_STAGING_ORDER_WRITES_ENABLED || "").toLowerCase() === "true",
       paymentWritePilot: String(env.D1_STAGING_PAYMENT_WRITES_ENABLED || "").toLowerCase() === "true",
       orderCoordinatorConfigured: Boolean(env.ORDER_COORDINATOR),
@@ -2684,6 +2698,7 @@ async function handle(request, env) {
   const deviceAdminWrite = deviceAdminPath && ["POST", "PUT", "PATCH", "DELETE"].includes(request.method);
   const orderUpdateMatch = path.match(/^\/v1\/pos\/orders\/(\d+)$/);
   const isOrderUpdate = request.method === "PUT" && Boolean(orderUpdateMatch);
+  const isOrderRestore = isOrderUpdate && bridgeClaims?.scope === "orders.restore";
   const orderCompleteMatch = path.match(/^\/v1\/pos\/orders\/(\d+)\/complete$/);
   const isOrderComplete = request.method === "PUT" && Boolean(orderCompleteMatch);
   const settlementMatch = path.match(/^\/v1\/(?:pos\/)?orders\/(\d+)\/settle$/);
@@ -2790,7 +2805,7 @@ async function handle(request, env) {
   if (isOrderCreate && (!bridgeClaims || directKeyAuthorized || bridgeClaims.scope !== "new_order.create")) {
     return json({ error: "A signed order-creation permission is required" }, 403);
   }
-  if (isOrderUpdate && (!bridgeClaims || directKeyAuthorized || bridgeClaims.scope !== "orders.edit_open")) {
+  if (isOrderUpdate && (!bridgeClaims || directKeyAuthorized || !["orders.edit_open", "orders.restore"].includes(bridgeClaims.scope))) {
     return json({ error: "A signed open-order edit permission is required" }, 403);
   }
   if (isOrderComplete && (!bridgeClaims || directKeyAuthorized || bridgeClaims.scope !== "orders.edit_open")) {
@@ -2942,7 +2957,7 @@ async function handle(request, env) {
     let requiredScope = "menu.view";
     if (isSettlement) requiredScope = "payments.create";
     else if (isOrderCreate) requiredScope = "new_order.create";
-    else if (isOrderUpdate) requiredScope = "orders.edit_open";
+    else if (isOrderUpdate) requiredScope = isOrderRestore ? "orders.restore" : "orders.edit_open";
     else if (isOrderComplete) requiredScope = "orders.edit_open";
     else if (isKotCreate) requiredScope = "kitchen.print";
     else if (kotUpdate) requiredScope = "kitchen.edit";
@@ -3005,7 +3020,7 @@ async function handle(request, env) {
   if (isOrderUpdate) {
     const orderId = Number(orderUpdateMatch[1]);
     if (!Number.isSafeInteger(orderId) || orderId <= 0) return json({ error: "A valid order ID is required" }, 400);
-    return coordinatedWrite(request, env, business.value, bridgeClaims, "update-order", orderId);
+    return coordinatedWrite(request, env, business.value, bridgeClaims, isOrderRestore ? "restore-order" : "update-order", orderId);
   }
   if (isOrderComplete) {
     const orderId = Number(orderCompleteMatch[1]);
@@ -3176,6 +3191,10 @@ async function handle(request, env) {
     const order = await env.DB.prepare(
       "SELECT o.*, c.name AS customer_name, c.phone AS customer_phone, c.email AS customer_email, c.gstin AS customer_gstin, " +
       "c.birth_date AS customer_birth_date, c.address AS customer_address, c.city AS customer_city, c.state AS customer_state " +
+      ",(SELECT a.event_type FROM order_activity a WHERE a.order_id = o.id AND a.business_id = o.business_id " +
+      "AND a.event_type IN ('Order cancelled', 'Order voided') ORDER BY a.id DESC LIMIT 1) AS cancellation_event_type, " +
+      "EXISTS (SELECT 1 FROM order_cancellation_snapshots s WHERE s.order_id = o.id AND s.business_id = o.business_id " +
+      "AND s.restored_at IS NULL) AS restore_available " +
       "FROM orders o LEFT JOIN customers c ON c.id = o.customer_id AND c.business_id = o.business_id " +
       "WHERE o.business_id = ? AND o.id = ? LIMIT 1"
     ).bind(businessId, orderId).first();
@@ -3395,6 +3414,7 @@ export class OrderCoordinator {
       : operation === "create-kot" ? "kitchen.print"
       : operation === "cancel-order" ? "orders.cancel"
       : operation === "update-order" ? "orders.edit_open"
+      : operation === "restore-order" ? "orders.restore"
       : operation === "complete-order" ? "orders.edit_open"
       : operation === "mark-printed" ? "orders.print_open"
       : operation === "update-qr-status" ? "orders.edit_open"
@@ -3427,6 +3447,8 @@ export class OrderCoordinator {
         ? await settleOrder(actionRequest, this.env, businessId, claims, orderId)
         : operation === "update-order"
           ? await updateOpenOrder(actionRequest, this.env, businessId, claims, orderId)
+      : operation === "restore-order"
+        ? await restoreCancelledOrder(this.env, businessId, claims, orderId, payload.body && typeof payload.body === "object" ? payload.body : {})
       : operation === "complete-order"
         ? await completeOrder(this.env, businessId, orderId, claims)
         : operation === "create-kot"

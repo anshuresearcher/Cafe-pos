@@ -14,3 +14,11 @@ cafe_pos_neon_backup.sql
 .env*
 **/.wrangler/
 **/.dev.vars*
+
+# Private database migration exports and resyncs must never be committed.
+business*-resync*.sql
+business*-resync*-output.txt
+remaining-resync*.sql
+remaining-resync*-output.txt
+orders-catchup*.sql
+catchup-base.sql

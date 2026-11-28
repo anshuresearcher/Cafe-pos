@@ -372,7 +372,7 @@ function hashSessionToken(token) {
     return crypto.createHash("sha256").update(String(token || "")).digest("hex");
 }
 
-function createD1StagingBridgeToken(userId, businessId, scope, deviceId = null) {
+function createD1StagingBridgeToken(userId, businessId, scope, deviceId = null, capabilities = null) {
     const secret = String(process.env.D1_STAGING_BRIDGE_SECRET || "");
     if (secret.length < 32) throw new Error("D1 staging bridge is not configured");
     const issuedAt = Math.floor(Date.now() / 1000);
@@ -384,6 +384,8 @@ function createD1StagingBridgeToken(userId, businessId, scope, deviceId = null) 
         sub: Number(userId),
         business_id: Number(businessId),
         scope: String(scope),
+        can_override_discount: capabilities?.overrideDiscount === true,
+        can_override_charge: capabilities?.overrideCharge === true,
         device_id: String(deviceId || "").trim().slice(0, 128) || null,
         iat: issuedAt,
         exp: issuedAt + 90
@@ -1009,6 +1011,11 @@ async function assertActiveDeviceAndLicense(deviceId, expectedBusinessId = null)
 function permissionForRequest(req) {
     const path = req.path;
     const method = req.method.toUpperCase();
+    const restoreBody = req.body && typeof req.body === "object" ? req.body : {};
+    if (/^\/orders\/\d+$/.test(path) && ["PUT", "PATCH"].includes(method) &&
+        (restoreBody.restoreCancelled === true || restoreBody.restore_cancelled === true || restoreBody.restoreVoided === true || restoreBody.restore_voided === true)) {
+        return "orders.view";
+    }
     if (path.startsWith('/auth/')) return null;
     if (path === '/d1-staging/menu' || path === '/d1-staging/menu/categories') return 'menu.view';
     if (path === '/d1-staging/business') return 'settings.view';
@@ -1089,6 +1096,10 @@ function permissionForRequest(req) {
     return null;
 }
 
+function isAdminPOSUser(req) {
+    return req?.user?.is_owner === true || String(req?.user?.profile_name || "").trim().toLocaleLowerCase() === "admin";
+}
+
 async function featurePermissionsForRequest(req) {
     const path = String(req.path || "").replace(/^\/api(?=\/)/, "").replace(/^\/d1-staging(?=\/)/, "");
     const method = String(req.method || "GET").toUpperCase();
@@ -1104,6 +1115,9 @@ async function featurePermissionsForRequest(req) {
         || Number(body.discount || body.discountAmount || body.discount_amount || checkout.discount || 0) > 0
         || [body.items, checkout.items].some(items => Array.isArray(items) && items.some(item => item && (item.itemDiscountRuleId || item.item_discount_rule_id)));
     const orderIdPath = /^\/orders\/\d+(?:\/|$)/.test(path);
+
+    if (body.discountOverride === true || body.discount_override === true || checkout.discountOverride === true) add("override_discount");
+    if (body.chargeOverride === true || body.charge_override === true || checkout.chargeOverride === true) add("override_charge");
 
     if (path === "/settings" && isWrite) add("pos_preferences");
     if ((path === "/printers" || path.startsWith("/printers/")) && isWrite) add("manage_printers");
@@ -1139,15 +1153,18 @@ async function featurePermissionsForRequest(req) {
     if (/^\/orders\/\d+\/cancel$/.test(path) && isWrite) add("cancel_sale");
     if ((path === "/orders" || path.startsWith("/orders/")) && method === "GET" && /^(closed|completed|settled)$/i.test(String(req.query?.status || req.query?.tab || ""))) add("view_closed_orders");
     if (orderIdPath && ["PUT", "PATCH"].includes(method)) {
+        const restoreRequest = /^\/orders\/\d+$/.test(path) && ["PUT", "PATCH"].includes(String(req.method || "").toUpperCase()) &&
+            (req.body?.restoreCancelled === true || req.body?.restore_cancelled === true || req.body?.restoreVoided === true || req.body?.restore_voided === true);
         if (body.checkout && typeof body.checkout === "object") add("record_payment_and_settle_order");
         if (body.status && /cancel/i.test(String(body.status))) add("cancel_sale");
         if (body.status && /void/i.test(String(body.status))) add("void_sale");
         if (body.restoreCancelled === true || body.restore_cancelled === true) add("uncancel_sale");
         if (body.restoreVoided === true || body.restore_voided === true) add("unvoid_sale");
         if (hasDiscount || body.itemDiscounts || body.item_discounts) add("apply_discount");
-        if (body.chargeAdjustmentId !== undefined || body.charge_amount !== undefined) add("edit_charge");
+        if (body.chargeAdjustmentId || body.charge_amount !== undefined) add("edit_charge");
         const orderId = Number(path.match(/^\/orders\/(\d+)/)?.[1]);
         const state = Number.isInteger(orderId) && orderId > 0 && Number(req.user?.business_id) > 0
+            && !restoreRequest
             ? (await pool.query("SELECT status,bill_printed_at,customer_id,public_tracking_token FROM orders WHERE id=$1 AND business_id=$2", [orderId, Number(req.user.business_id)])).rows[0]
             : null;
         const isClosed = String(state?.status || "").toLowerCase() === "completed";
@@ -1157,7 +1174,7 @@ async function featurePermissionsForRequest(req) {
             if (body.items !== undefined || body.orderType !== undefined || body.tableNumber !== undefined) add("edit_order_after_print");
             if (body.customerId !== undefined && Number(body.customerId || 0) !== Number(state?.customer_id || 0)) add("edit_customer_after_bill_print");
             if (hasDiscount || body.marketingDealId !== undefined) add("edit_coupons_offers_after_bill_print");
-            if (body.chargeAdjustmentId !== undefined || body.charge_amount !== undefined) add("edit_charge_after_bill_print");
+            if (body.chargeAdjustmentId || body.charge_amount !== undefined || body.chargeOverride === true || body.charge_override === true) add("edit_charge_after_bill_print");
             if (body.transferItems === true || body.transfer_items === true) add("transfer_items_after_bill_print");
         } else if (body.transferItems === true || body.transfer_items === true) {
             add("transfer_items_before_bill_print");
@@ -1297,7 +1314,9 @@ async function requireAuth(req, res, next) {
             const required = permissionForRequest(req);
             if (!required) return res.status(403).json({ error: 'Permission denied: no permission mapping exists for this endpoint' });
             const permissions = user.permissions && typeof user.permissions === "object" ? user.permissions : {};
-            const hasRequestedPermission = required === "orders.cancel"
+            const hasRequestedPermission = restoreRequest
+                ? true
+                : required === "orders.cancel"
                 ? ["orders.edit_open", "orders.edit", "orders.cancel_closed"].some(key => permissions[key] === true)
                 : required === "qr_service_requests.view"
                     ? ["orders.view", "tables.view", "kitchen.view", "new_order.view", "dashboard.view"].some(key => permissions[key] === true)
@@ -1605,6 +1624,16 @@ async function ensureBusinessTables() {
     )`);
     await pool.query(`ALTER TABLE order_activity ADD COLUMN IF NOT EXISTS actor_user_id INTEGER REFERENCES app_users(id) ON DELETE SET NULL`);
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_order_activity_order_time ON order_activity(order_id, created_at DESC)`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS order_cancellation_snapshots (
+        id BIGSERIAL PRIMARY KEY,
+        business_id INTEGER NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+        order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+        previous_status VARCHAR(30) NOT NULL,
+        kot_snapshot JSONB NOT NULL DEFAULT '[]'::jsonb,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        restored_at TIMESTAMPTZ
+    )`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_order_cancellation_snapshots_active ON order_cancellation_snapshots(business_id,order_id,id DESC) WHERE restored_at IS NULL`);
     await pool.query(`
         UPDATE orders o
         SET cancelled_at = COALESCE(
@@ -2966,16 +2995,45 @@ app.post("/public-menu/:token/orders", async (req, res) => {
                 const businessLogoResult = await client.query("SELECT b.logo_url,COALESCE(brand.show_powered_by_cafe_pilot,TRUE) AS show_powered_by_cafe_pilot FROM businesses b LEFT JOIN support_business_branding brand ON brand.business_id=b.id WHERE b.id=$1", [businessId]);
                 const billingSettingsSnapshot = createBillingSettingsSnapshot(businessSettings, qrChannel, businessLogoResult.rows[0]?.logo_url || "", businessLogoResult.rows[0]?.show_powered_by_cafe_pilot);
                 const requestedCurrentOrder = req.body?.currentOrder && typeof req.body.currentOrder === "object" ? req.body.currentOrder : {};
+                const tableOrderAction = ["append", "new"].includes(String(req.body?.tableOrderAction || "").toLowerCase())
+                    ? String(req.body.tableOrderAction).toLowerCase() : "";
+                const selectedTableOrderId = Number(req.body?.targetOrderId);
                 const currentOrderId = Number(requestedCurrentOrder.orderId);
                 const currentTrackingToken = String(requestedCurrentOrder.trackingToken || "");
                 let existingOrder = null;
-                if (Number.isInteger(currentOrderId) && currentOrderId > 0 && /^[a-f0-9]{48}$/i.test(currentTrackingToken)) {
+                if (tableOrderAction === "append") {
+                    if (!Number.isSafeInteger(selectedTableOrderId) || selectedTableOrderId <= 0) {
+                        throw Object.assign(new Error("Choose an active table order to add these items to."), { status: 400 });
+                    }
+                    const selectedResult = await client.query(`
+                        SELECT id,order_number,order_type,table_number,total,status,customer_id,public_tracking_token
+                        FROM orders
+                        WHERE id=$1 AND business_id=$2 AND public_tracking_token IS NOT NULL
+                          AND status NOT IN ('Completed','Cancelled')
+                          AND LOWER(order_type)=LOWER($3)
+                          AND table_number IS NOT DISTINCT FROM $4
+                        FOR UPDATE
+                    `, [selectedTableOrderId, businessId, orderType, assignedTableNumber]);
+                    const selectedOrder = selectedResult.rows[0];
+                    if (!selectedOrder) {
+                        throw Object.assign(new Error("That table order is no longer open. Refresh and choose an active order."), { status: 409, code: "QR_TABLE_ORDER_NOT_AVAILABLE" });
+                    }
+                    const paidResult = await client.query(`
+                        SELECT COALESCE(SUM(amount),0) AS amount_collected
+                        FROM payments WHERE order_id=$1 AND business_id=$2 AND payment_status='Success'
+                    `, [selectedOrder.id, businessId]);
+                    if (Number(paidResult.rows[0]?.amount_collected || 0) >= Number(selectedOrder.total || 0) - 0.009) {
+                        throw Object.assign(new Error("That table order has already been paid. Start a separate order."), { status: 409, code: "QR_TABLE_ORDER_NOT_AVAILABLE" });
+                    }
+                    existingOrder = selectedOrder;
+                }
+                if (!existingOrder && tableOrderAction !== "new" && Number.isInteger(currentOrderId) && currentOrderId > 0 && /^[a-f0-9]{48}$/i.test(currentTrackingToken)) {
                     const currentResult = await client.query(`
                         SELECT id,order_number,order_type,table_number,total,status,customer_id,public_tracking_token
                         FROM orders
-                        WHERE id=$1 AND business_id=$2 AND public_tracking_token=$3
+                        WHERE id=$1 AND business_id=$2 AND public_tracking_token=$3 AND customer_id=$4
                         FOR UPDATE
-                    `, [currentOrderId, businessId, currentTrackingToken]);
+                    `, [currentOrderId, businessId, currentTrackingToken, guestCustomer.id]);
                     const candidate = currentResult.rows[0];
                     if (candidate && !["completed", "cancelled"].includes(String(candidate.status || "").toLowerCase()) &&
                         String(candidate.order_type || "").toLowerCase() === orderType.toLowerCase() &&
@@ -2988,19 +3046,19 @@ app.post("/public-menu/:token/orders", async (req, res) => {
                         if (Number(paidResult.rows[0]?.amount_collected || 0) < Number(candidate.total || 0) - 0.009) existingOrder = candidate;
                     }
                 }
-                if (!existingOrder && sessionKey) {
+                if (!existingOrder && tableOrderAction !== "new") {
                     const sessionOrderResult = await client.query(`
                         SELECT id,order_number,order_type,table_number,total,status,customer_id,public_tracking_token
                         FROM orders
                         WHERE business_id=$1
-                          AND (public_session_key=$2 OR (public_session_key IS NULL AND customer_id=$3 AND public_tracking_token IS NOT NULL))
+                          AND customer_id=$2 AND public_tracking_token IS NOT NULL
                           AND status NOT IN ('Completed','Cancelled')
                           AND LOWER(order_type)=LOWER($4)
                           AND table_number IS NOT DISTINCT FROM $5
-                        ORDER BY CASE WHEN public_session_key=$2 THEN 0 ELSE 1 END,id ASC
+                        ORDER BY CASE WHEN $3::varchar IS NOT NULL AND public_session_key=$3 THEN 0 ELSE 1 END,id DESC
                         LIMIT 1
                         FOR UPDATE
-                    `, [businessId, sessionKey, guestCustomer.id, orderType, assignedTableNumber]);
+                    `, [businessId, guestCustomer.id, sessionKey, orderType, assignedTableNumber]);
                     const candidate = sessionOrderResult.rows[0];
                     if (candidate && Number(candidate.customer_id || 0) === Number(guestCustomer.id)) {
                         const paidResult = await client.query(`
@@ -3009,6 +3067,26 @@ app.post("/public-menu/:token/orders", async (req, res) => {
                             WHERE order_id=$1 AND business_id=$2 AND payment_status='Success'
                         `, [candidate.id, businessId]);
                         if (Number(paidResult.rows[0]?.amount_collected || 0) < Number(candidate.total || 0) - 0.009) existingOrder = candidate;
+                    }
+                }
+                if (!existingOrder && tableOrderAction !== "new" && orderType === "Dine-in") {
+                    const otherGuestOrders = await client.query(`
+                        SELECT o.id,o.order_number
+                        FROM orders o
+                        WHERE o.business_id=$1 AND o.public_tracking_token IS NOT NULL
+                          AND o.customer_id IS DISTINCT FROM $2
+                          AND o.status NOT IN ('Completed','Cancelled')
+                          AND LOWER(o.order_type)=LOWER($3)
+                          AND o.table_number IS NOT DISTINCT FROM $4
+                          AND COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.order_id=o.id AND p.business_id=o.business_id AND p.payment_status='Success'),0) < o.total - 0.009
+                        ORDER BY o.id DESC
+                        LIMIT 10
+                    `, [businessId, guestCustomer.id, orderType, assignedTableNumber]);
+                    if (otherGuestOrders.rows.length) {
+                        throw Object.assign(new Error("This table already has an active QR order. Choose whether to add your items to it or start a separate bill."), {
+                            status: 409, code: "QR_TABLE_ORDER_CHOICE_REQUIRED",
+                            orders: otherGuestOrders.rows.map(row => ({ orderId: Number(row.id), orderNumber: String(row.order_number || "") }))
+                        });
                     }
                 }
 
@@ -3057,8 +3135,8 @@ app.post("/public-menu/:token/orders", async (req, res) => {
                 if (!isAppendedOrder) {
                     await client.query(`
                         INSERT INTO order_activity(order_id,event_type,description,actor,business_id)
-                        VALUES($1,'QR order received','QR guest submitted an order.','QR guest',$2)
-                    `, [order.id, businessId]);
+                        VALUES($1,'QR order received','QR guest submitted an order.',$3,$2)
+                    `, [order.id, businessId, `QR guest: ${guestCustomerDetails.name} · ••${guestCustomerDetails.phone.replace(/\D/g, "").slice(-4)}`]);
                 }
                 if (isAppendedOrder) {
                     const invoiceAmounts = await client.query("SELECT subtotal,gst,total FROM orders WHERE id=$1 AND business_id=$2", [order.id, businessId]);
@@ -3070,9 +3148,9 @@ app.post("/public-menu/:token/orders", async (req, res) => {
                     }
                     await client.query(`
                         INSERT INTO order_activity(order_id,event_type,description,actor,business_id)
-                        SELECT id,'QR items added',$2,'QR guest',$3
+                        SELECT id,'QR items added',$2,$4,$3
                         FROM orders WHERE id=$1 AND business_id=$3
-                    `, [order.id, `${orderLines.reduce((sum, line) => sum + line.quantity, 0)} more item(s) added from the active QR session.`, businessId]);
+                    `, [order.id, `${orderLines.reduce((sum, line) => sum + line.quantity, 0)} more item(s) added from the active QR session.`, businessId, `QR guest: ${guestCustomerDetails.name} · ••${guestCustomerDetails.phone.replace(/\D/g, "").slice(-4)}`]);
                 }
                 if (sessionKey) {
                     await client.query(`
@@ -3094,7 +3172,7 @@ app.post("/public-menu/:token/orders", async (req, res) => {
         });
         res.status(201).json(result);
     } catch (error) {
-        if (error.status) return res.status(error.status).json({ error: error.message });
+        if (error.status) return res.status(error.status).json({ error: error.message, ...(error.code ? { code: error.code } : {}), ...(error.orders ? { orders: error.orders } : {}) });
         console.error("Place QR table order error:", error);
         res.status(500).json({ error: "Could not place the QR order" });
     }
@@ -3702,7 +3780,7 @@ function d1StagingPosRoute(req) {
     return null;
 }
 
-async function fetchD1StagingPos(req, endpoint, scope, { method = "GET", body = null, query = {} } = {}) {
+async function fetchD1StagingPos(req, endpoint, scope, { method = "GET", body = null, query = {}, capabilities = null } = {}) {
     const workerBaseUrl = getD1StagingWorkerBaseUrl();
     const bridgeSecret = String(process.env.D1_STAGING_BRIDGE_SECRET || "");
     const businessId = Number(req.user?.business_id);
@@ -3717,7 +3795,7 @@ async function fetchD1StagingPos(req, endpoint, scope, { method = "GET", body = 
         if (key === "business_id" || value === undefined || value === null || typeof value === "object") continue;
         params.set(key, String(value));
     }
-    const headers = { Accept: "application/json", "X-D1-Bridge-Token": createD1StagingBridgeToken(userId, businessId, scope, req.device?.device_id) };
+    const headers = { Accept: "application/json", "X-D1-Bridge-Token": createD1StagingBridgeToken(userId, businessId, scope, req.device?.device_id, capabilities) };
     const requestOptions = { method, headers, signal: AbortSignal.timeout(15000) };
     if (method !== "GET" && method !== "HEAD") {
         const payload = body && typeof body === "object" ? body : {};
@@ -3767,6 +3845,15 @@ function d1ItemSignature(items) {
         options: item?.options || []
     }));
     return JSON.stringify(normalized);
+}
+
+function d1OrderOverrideCapabilities(user) {
+    const permissions = user?.permissions && typeof user.permissions === "object" ? user.permissions : {};
+    const ownerDefaults = user?.is_owner === true && user?.permissions_override === null;
+    return {
+        overrideDiscount: ownerDefaults || permissions["pos_feature.override_discount"] === true,
+        overrideCharge: ownerDefaults || permissions["pos_feature.override_charge"] === true
+    };
 }
 
 app.use("/api", async (req, res, next) => {
@@ -3905,9 +3992,16 @@ app.use("/api", async (req, res, next) => {
         if (route.kind === "create-order") {
             const sourceBody = req.body && typeof req.body === "object" ? req.body : {};
             const checkout = sourceBody.checkout && typeof sourceBody.checkout === "object" ? sourceBody.checkout : null;
+            const overrideCapabilities = d1OrderOverrideCapabilities(req.user);
+            const discountOverride = sourceBody.discountOverride === true || sourceBody.discount_override === true || checkout?.discountOverride === true || checkout?.discount_override === true;
+            const chargeOverride = sourceBody.chargeOverride === true || sourceBody.charge_override === true || checkout?.chargeOverride === true || checkout?.charge_override === true;
+            if (discountOverride && !overrideCapabilities.overrideDiscount) return res.status(403).json({ error: "You do not have permission to override discounts." });
+            if (chargeOverride && !overrideCapabilities.overrideCharge) return res.status(403).json({ error: "You do not have permission to override charges." });
             const createBody = { ...sourceBody, initialStatus: "Open", status: "Open" };
+            if (discountOverride) createBody.discountOverride = true;
+            if (chargeOverride) createBody.chargeOverride = true;
             delete createBody.checkout;
-            const created = await fetchD1StagingPos(req, route.endpoint, route.scope, { method: "POST", body: createBody });
+            const created = await fetchD1StagingPos(req, route.endpoint, route.scope, { method: "POST", body: createBody, capabilities: overrideCapabilities });
             if (created.status < 200 || created.status >= 300) return res.status(created.status).json(created.body);
             if (!checkout) return res.status(created.status).json(created.body);
             const orderId = Number(created.body?.order?.id);
@@ -3926,8 +4020,19 @@ app.use("/api", async (req, res, next) => {
 
         if (route.kind === "update-order") {
             const body = req.body && typeof req.body === "object" ? req.body : {};
+            if (body.restoreCancelled === true || body.restore_cancelled === true || body.restoreVoided === true || body.restore_voided === true) {
+                const restored = await fetchD1StagingPos(req, "pos/orders/" + route.orderId, "orders.restore", { method: "PUT", body });
+                return res.status(restored.status).json(restored.body);
+            }
             const checkout = body.checkout && typeof body.checkout === "object" ? body.checkout : null;
+            const overrideCapabilities = d1OrderOverrideCapabilities(req.user);
+            const discountOverride = body.discountOverride === true || body.discount_override === true || checkout?.discountOverride === true || checkout?.discount_override === true;
+            const chargeOverride = body.chargeOverride === true || body.charge_override === true || checkout?.chargeOverride === true || checkout?.charge_override === true;
+            if (discountOverride && !overrideCapabilities.overrideDiscount) return res.status(403).json({ error: "You do not have permission to override discounts." });
+            if (chargeOverride && !overrideCapabilities.overrideCharge) return res.status(403).json({ error: "You do not have permission to override charges." });
             const updateBody = { ...body };
+            if (discountOverride) updateBody.discountOverride = true;
+            if (chargeOverride) updateBody.chargeOverride = true;
             delete updateBody.checkout;
             const existing = await fetchD1StagingPos(req, "pos/orders/" + route.orderId, "orders.view");
             if (existing.status < 200 || existing.status >= 300) return res.status(existing.status).json(existing.body);
@@ -3957,7 +4062,7 @@ app.use("/api", async (req, res, next) => {
             } else {
                 return res.status(409).json({ error: "This order cannot be edited in its current status." });
             }
-            const updated = await fetchD1StagingPos(req, "pos/orders/" + route.orderId, "orders.edit_open", { method: "PUT", body: updateBody });
+            const updated = await fetchD1StagingPos(req, "pos/orders/" + route.orderId, "orders.edit_open", { method: "PUT", body: updateBody, capabilities: overrideCapabilities });
             if (updated.status < 200 || updated.status >= 300) return res.status(updated.status).json(updated.body);
             if (!checkout) return res.status(updated.status).json(updated.body);
             const settled = await fetchD1StagingPos(req, "pos/orders/" + route.orderId + "/settle", "payments.create", { method: "POST", body: checkout });
@@ -6162,6 +6267,14 @@ app.post(
             subtotal = Math.round(lineNetAmounts.reduce((sum, value) => sum + value, 0) * 100) / 100;
             const discount = Number(b.discount || 0);
             const serviceCharge = Number(b.serviceCharge || 0);
+            const manualDiscountSubmitted = discount > 0 && !b.discountAdjustmentId && !b.marketingDealId;
+            const manualChargeSubmitted = serviceCharge > 0 && !b.chargeAdjustmentId;
+            if (manualDiscountSubmitted && b.discountOverride !== true && b.discount_override !== true) {
+                throw Object.assign(new Error("Manual discounts require the Override Discount permission."), { status: 403 });
+            }
+            if (manualChargeSubmitted && b.chargeOverride !== true && b.charge_override !== true) {
+                throw Object.assign(new Error("Manual charges require the Override Charge permission."), { status: 403 });
+            }
             if (!Number.isFinite(discount) || discount < 0 || discount > subtotal + 0.01) throw new Error("Discount must be between 0 and the order subtotal.");
             if (!Number.isFinite(serviceCharge) || serviceCharge < 0) throw new Error("Service charge is invalid.");
             let discountRemaining = Math.min(discount, subtotal);
@@ -6965,7 +7078,7 @@ app.get("/api/orders/:id", async (req, res) => {
         const orderId = Number(req.params.id);
         const businessId = Number(req.user.business_id);
         const orderQuery = pool.query(
-            "SELECT o.*,COALESCE(NULLIF(o.sales_channel_name,''),CASE WHEN o.public_tracking_token IS NOT NULL THEN 'Slash ' || o.order_type ELSE o.order_type END) AS sale_channel,c.name AS customer_name,c.phone AS customer_phone,c.email AS customer_email,c.gstin AS customer_gstin,c.birth_date AS customer_birth_date,c.address AS customer_address,c.city AS customer_city,c.state AS customer_state,(SELECT i.invoice_number FROM invoices i WHERE i.order_id=o.id AND i.business_id=o.business_id ORDER BY i.id DESC LIMIT 1) AS invoice_number,(SELECT a.actor FROM order_activity a WHERE a.order_id=o.id AND a.business_id=o.business_id AND a.event_type='Order created' ORDER BY a.created_at ASC LIMIT 1) AS cashier_name,COALESCE(summary.amount_collected,0) AS amount_collected,COALESCE(summary.allocations,'[]'::json) AS payment_allocations FROM orders o LEFT JOIN customers c ON c.id=o.customer_id LEFT JOIN LATERAL (SELECT COALESCE(SUM(t.amount),0) AS amount_collected,COALESCE(json_agg(json_build_object('method',t.payment_method,'amount',t.amount) ORDER BY t.payment_method),'[]'::json) AS allocations FROM (SELECT payment_method,SUM(amount) AS amount FROM payments WHERE order_id=o.id AND business_id=o.business_id AND payment_status='Success' GROUP BY payment_method) t) summary ON TRUE WHERE o.id=$1 AND o.business_id=$2",
+            "SELECT o.*,COALESCE(NULLIF(o.sales_channel_name,''),CASE WHEN o.public_tracking_token IS NOT NULL THEN 'Slash ' || o.order_type ELSE o.order_type END) AS sale_channel,c.name AS customer_name,c.phone AS customer_phone,c.email AS customer_email,c.gstin AS customer_gstin,c.birth_date AS customer_birth_date,c.address AS customer_address,c.city AS customer_city,c.state AS customer_state,(SELECT i.invoice_number FROM invoices i WHERE i.order_id=o.id AND i.business_id=o.business_id ORDER BY i.id DESC LIMIT 1) AS invoice_number,(SELECT a.actor FROM order_activity a WHERE a.order_id=o.id AND a.business_id=o.business_id AND a.event_type='Order created' ORDER BY a.created_at ASC LIMIT 1) AS cashier_name,(SELECT a.event_type FROM order_activity a WHERE a.order_id=o.id AND a.business_id=o.business_id AND a.event_type IN ('Order cancelled','Order voided') ORDER BY a.created_at DESC,a.id DESC LIMIT 1) AS cancellation_event_type,EXISTS(SELECT 1 FROM order_cancellation_snapshots s WHERE s.order_id=o.id AND s.business_id=o.business_id AND s.restored_at IS NULL) AS restore_available,COALESCE(summary.amount_collected,0) AS amount_collected,COALESCE(summary.allocations,'[]'::json) AS payment_allocations FROM orders o LEFT JOIN customers c ON c.id=o.customer_id LEFT JOIN LATERAL (SELECT COALESCE(SUM(t.amount),0) AS amount_collected,COALESCE(json_agg(json_build_object('method',t.payment_method,'amount',t.amount) ORDER BY t.payment_method),'[]'::json) AS allocations FROM (SELECT payment_method,SUM(amount) AS amount FROM payments WHERE order_id=o.id AND business_id=o.business_id AND payment_status='Success' GROUP BY payment_method) t) summary ON TRUE WHERE o.id=$1 AND o.business_id=$2",
             [orderId, businessId]
         );
         const itemsQuery = pool.query(
@@ -7005,6 +7118,56 @@ app.put(
 
             if (!Number.isInteger(orderId) || orderId <= 0) {
                 throw new Error("Invalid order ID");
+            }
+
+            const restoreCancelled = req.body?.restoreCancelled === true || req.body?.restore_cancelled === true;
+            const restoreVoided = req.body?.restoreVoided === true || req.body?.restore_voided === true;
+            if (restoreCancelled || restoreVoided) {
+                if (restoreCancelled && restoreVoided) throw Object.assign(new Error("Choose either restore cancelled order or unvoid bill."), { status: 400 });
+                if (!isAdminPOSUser(req)) throw Object.assign(new Error("Only an admin can restore cancelled or voided orders."), { status: 403 });
+                const businessId = Number(req.user.business_id);
+                const locked = await client.query("SELECT * FROM orders WHERE id=$1 AND business_id=$2 FOR UPDATE", [orderId, businessId]);
+                const cancelledOrder = locked.rows[0];
+                if (!cancelledOrder) throw Object.assign(new Error("Order not found"), { status: 404 });
+                if (String(cancelledOrder.status || "").toLowerCase() !== "cancelled") throw Object.assign(new Error("Only a cancelled or voided order can be restored."), { status: 409 });
+                const snapshotResult = await client.query(`
+                    SELECT id,previous_status,kot_snapshot
+                    FROM order_cancellation_snapshots
+                    WHERE business_id=$1 AND order_id=$2 AND restored_at IS NULL
+                    ORDER BY id DESC LIMIT 1 FOR UPDATE
+                `, [businessId, orderId]);
+                const snapshot = snapshotResult.rows[0];
+                if (!snapshot) throw Object.assign(new Error("This order has no saved restore snapshot. Create a new order to preserve kitchen tracking."), { status: 409 });
+                const previousStatus = String(snapshot.previous_status || "");
+                const wasVoided = previousStatus.toLowerCase() === "completed";
+                if (restoreVoided !== wasVoided) throw Object.assign(new Error(wasVoided ? "Use Unvoid to restore this closed bill." : "Use Uncancel to restore this open order."), { status: 400 });
+                if (!["Open", "Pending", "Preparing", "Ready", "Completed"].includes(previousStatus)) throw Object.assign(new Error("The saved order status cannot be restored safely."), { status: 409 });
+                const kotSnapshot = Array.isArray(snapshot.kot_snapshot) ? snapshot.kot_snapshot : [];
+                if (kotSnapshot.length) {
+                    await client.query(`
+                        UPDATE kot AS k
+                        SET status=s.status,quantity=s.quantity,cancelled_quantity=s.cancelled_quantity
+                        FROM jsonb_to_recordset($1::jsonb) AS s(id BIGINT,status VARCHAR(30),quantity INTEGER,cancelled_quantity INTEGER)
+                        WHERE k.id=s.id AND k.order_id=$2 AND k.business_id=$3
+                    `, [JSON.stringify(kotSnapshot), orderId, businessId]);
+                }
+                const restored = await client.query("UPDATE orders SET status=$1,updated_at=CURRENT_TIMESTAMP WHERE id=$2 AND business_id=$3 RETURNING *", [previousStatus, orderId, businessId]);
+                await client.query("UPDATE order_cancellation_snapshots SET restored_at=CURRENT_TIMESTAMP WHERE id=$1 AND business_id=$2", [snapshot.id, businessId]);
+                if (cancelledOrder.order_type === "Dine-in" && cancelledOrder.table_number) {
+                    await client.query(`
+                        UPDATE restaurant_tables t SET status=CASE WHEN EXISTS(
+                            SELECT 1 FROM orders o WHERE o.business_id=$2 AND o.order_type='Dine-in'
+                              AND (o.table_number::text=t.table_number::text OR (o.table_number::text !~ '^[0-9]+$' AND t.id::text=o.table_number::text))
+                              AND o.status NOT IN ('Completed','Cancelled')
+                        ) THEN 'Occupied' ELSE 'Available' END
+                        WHERE t.business_id=$2 AND (
+                            t.table_number::text=$1 OR ($1 !~ '^[0-9]+$' AND t.id::text=$1)
+                        )
+                    `, [cancelledOrder.table_number, businessId]);
+                }
+                await recordOrderActivity(client, orderId, wasVoided ? "Order unvoided" : "Order uncancelled", `Order restored to ${previousStatus} by ${orderActivityActorLabel(req)}.`, req);
+                await client.query("COMMIT");
+                return res.json({ success: true, restored: true, order: restored.rows[0] });
             }
 
             const {
@@ -7059,6 +7222,16 @@ app.put(
             await assertBillingAdjustmentAvailableForChannel(client, Number(req.user.business_id), discountAdjustmentId, saleChannel.key);
             await assertBillingAdjustmentAvailableForChannel(client, Number(req.user.business_id), chargeAdjustmentId, saleChannel.key);
             const calculation = await calculatePosOrderTotals(client, Number(req.user.business_id), items, orderType, orderSettings, discount, serviceCharge, saleChannel.key);
+            if (!discountAdjustmentId && !marketingDealId && req.body.discountOverride !== true && req.body.discount_override !== true) {
+                const oldManualDiscount = Math.max(0, Number(existingOrder.discount || 0));
+                if (Math.abs(Number(calculation.orderDiscount || 0) - oldManualDiscount) > 0.009) {
+                    throw Object.assign(new Error("Changing a manual discount requires the Override Discount permission."), { status: 403 });
+                }
+            }
+            if (!chargeAdjustmentId && req.body.chargeOverride !== true && req.body.charge_override !== true &&
+                Math.abs(Number(calculation.serviceCharge || 0) - Number(existingOrder.service_charge || 0)) > 0.009) {
+                throw Object.assign(new Error("Changing a manual charge requires the Override Charge permission."), { status: 403 });
+            }
             const normalizedItems = calculation.items;
             const appliedSubtotal = calculation.subtotal;
             const appliedGst = calculation.gst;
@@ -7326,6 +7499,18 @@ app.put(
             if (!reason || !allowedReasons.includes(reason)) {
                 throw Object.assign(new Error(allowedReasons.length ? "Choose a cancellation reason from Settings." : "Add a cancellation reason in Settings before cancelling orders."), { status: 400 });
             }
+
+            const kotSnapshotResult = await client.query(`
+                SELECT id,status,quantity,cancelled_quantity
+                FROM kot
+                WHERE order_id=$1 AND business_id=$2 AND quantity>0
+                ORDER BY id
+                FOR UPDATE
+            `, [req.params.id, businessId]);
+            await client.query(`
+                INSERT INTO order_cancellation_snapshots(business_id,order_id,previous_status,kot_snapshot)
+                VALUES($1,$2,$3,$4::jsonb)
+            `, [businessId, order.id, String(order.status || "Open"), JSON.stringify(kotSnapshotResult.rows)]);
 
 
             const result =
@@ -10972,7 +11157,7 @@ const ACCESS_FEATURE_PERMISSIONS_SERVER = [
     "pos_feature.edit_order_after_print", "pos_feature.manage_printers", "pos_feature.manage_rista_cards",
     "pos_feature.manage_sold_out_items", "pos_feature.manage_weighing_scale", "pos_feature.manual_close_of_day",
     "pos_feature.mark_out_of_stock", "pos_feature.modify_prepaid_balance", "pos_feature.open_order_printing",
-    "pos_feature.order_reprint", "pos_feature.override_batch_selection_in_pos", "pos_feature.override_discount",
+    "pos_feature.order_reprint", "pos_feature.override_batch_selection_in_pos", "pos_feature.override_discount", "pos_feature.override_charge",
     "pos_feature.pos_preferences", "pos_feature.record_payment_and_settle_bill", "pos_feature.record_payment_and_settle_order", "pos_feature.reprint_kots",
     "pos_feature.reprint_invoice_after_settlement", "pos_feature.restrict_delivery_status_update", "pos_feature.restrict_manual_batch_verification",
     "pos_feature.return_sale", "pos_feature.save_or_hold_an_order", "pos_feature.send_digital_bill", "pos_feature.split_bill",

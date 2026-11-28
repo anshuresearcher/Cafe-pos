@@ -37,14 +37,31 @@ const CHECK_SQL = {
 function parseArgs(args) {
   const options = {};
   for (let i = 0; i < args.length; i += 1) {
-    if (["--input", "--schema-output", "--data-output", "--manifest-output"].includes(args[i])) {
+    if (["--input", "--schema-output", "--data-output", "--manifest-output", "--business-ids"].includes(args[i])) {
       options[args[i].slice(2)] = args[++i];
+    } else if (args[i] === "--data-only") {
+      options.dataOnly = true;
     } else {
-      throw new Error("Usage: node scripts/pgdump-public-to-d1.js --input <backup.sql> --schema-output <schema.sql> --data-output <snapshot.sql> --manifest-output <manifest.json>");
+      throw new Error("Usage: node scripts/pgdump-public-to-d1.js --input <backup.sql> [--schema-output <schema.sql>] --data-output <snapshot.sql> --manifest-output <manifest.json> [--business-ids 1,18 --data-only]");
     }
   }
-  for (const key of ["input", "schema-output", "data-output", "manifest-output"]) {
+  for (const key of ["input", "data-output", "manifest-output"]) {
     if (!options[key]) throw new Error("Missing required option --" + key + ".");
+  }
+  if (!options.dataOnly && !options["schema-output"]) throw new Error("Missing required option --schema-output.");
+  if (Boolean(options.dataOnly) !== Boolean(options["business-ids"])) {
+    throw new Error("Business-scoped exports require both --business-ids and --data-only.");
+  }
+  if (options["business-ids"]) {
+    const parts = options["business-ids"].split(",").map(value => value.trim());
+    if (!parts.length || parts.some(value => !/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) <= 0)) {
+      throw new Error("--business-ids must be a comma-separated list of positive integer IDs.");
+    }
+    options.businessIds = [...new Set(parts.map(Number))].sort((a, b) => a - b);
+    if (options.businessIds.length !== parts.length) throw new Error("--business-ids cannot contain duplicates.");
+    if (options.businessIds.join(",") !== "1,18") {
+      throw new Error("This Production migration is restricted to business IDs 1 and 18.");
+    }
   }
   return options;
 }
@@ -160,8 +177,14 @@ function parsePublicTables(source) {
     if (!columns.length) throw new Error("No columns parsed for public." + name + ".");
     tables.set(name, { name, columns, primaryKey: [], foreignKeys: [], uniqueConstraints: [], checkConstraints: inlineChecks });
   }
-  if (tables.size !== 46) {
-    throw new Error("Expected 46 public application tables in the backup, found " + tables.size + ".");
+  // The original source snapshot contained 46 tables. Production now also has
+  // order_cancellation_snapshots, which is represented by migration 0004.
+  // Accept that known, migrated addition while still stopping on an unknown schema drift.
+  const expectedBaseTableCount = 46;
+  const hasKnownMigratedTable = tables.size === expectedBaseTableCount + 1 &&
+    tables.has("order_cancellation_snapshots");
+  if (tables.size !== expectedBaseTableCount && !hasKnownMigratedTable) {
+    throw new Error("Expected 46 public application tables, optionally plus the migrated order_cancellation_snapshots table; found " + tables.size + ".");
   }
 
   const constraint = /^ALTER TABLE ONLY public\.([A-Za-z0-9_]+)\s+ADD CONSTRAINT\s+([A-Za-z0-9_]+)\s+([\s\S]*?);/gm;
@@ -474,8 +497,8 @@ function splitUtf8(value, maxBytes) {
   return chunks;
 }
 
-function exportCopyData(source, tables, tableOrder) {
-  const rowsByTable = new Map([...tables.keys()].map(name => [name, []]));
+function exportCopyData(source, tables, tableOrder, businessIds = null) {
+  let rowsByTable = new Map([...tables.keys()].map(name => [name, []]));
   const countsByBusiness = {};
   const seen = new Set();
   const lines = source.split(/\r?\n/);
@@ -518,9 +541,82 @@ function exportCopyData(source, tables, tableOrder) {
     throw new Error("Missing COPY sections for public tables: " + missing.join(", "));
   }
 
+  const sourceBusinessScopedRowsByBusinessId = { ...countsByBusiness };
+  const systemTablesIncluded = [];
+  let sourceBusinessIdsFromBusinessRows = [];
+  if (businessIds) {
+    const allowedIds = new Set(businessIds.map(String));
+    const allRowsByTable = rowsByTable;
+    const businessRows = allRowsByTable.get("businesses") || [];
+    const businessIdIndex = businessRows[0]?.columns.indexOf("id") ?? -1;
+    sourceBusinessIdsFromBusinessRows = businessRows
+      .filter(row => businessIdIndex >= 0 && row.values[businessIdIndex] !== null)
+      .map(row => Number(row.values[businessIdIndex]));
+    const foundBusinessIds = new Set(businessRows
+      .filter(row => businessIdIndex >= 0 && row.values[businessIdIndex] !== null)
+      .map(row => row.values[businessIdIndex]));
+    const missingBusinessIds = businessIds.filter(id => !foundBusinessIds.has(String(id)));
+    if (missingBusinessIds.length) {
+      throw new Error("The source dump is missing selected business row(s): " + missingBusinessIds.join(", ") + ". No snapshot was written.");
+    }
+
+    const orderRows = allRowsByTable.get("orders") || [];
+    const orderIdIndex = orderRows[0]?.columns.indexOf("id") ?? -1;
+    const orderBusinessIndex = orderRows[0]?.columns.indexOf("business_id") ?? -1;
+    const selectedOrderIds = new Set(orderRows
+      .filter(row => orderBusinessIndex >= 0 && allowedIds.has(row.values[orderBusinessIndex]))
+      .map(row => row.values[orderIdIndex]));
+
+    rowsByTable = new Map([...tables.keys()].map(name => [name, []]));
+    for (const [name, rows] of allRowsByTable.entries()) {
+      const firstRow = rows[0];
+      if (!firstRow) continue;
+
+      if (name === "businesses") {
+        rowsByTable.set(name, rows.filter(row => allowedIds.has(row.values[row.columns.indexOf("id")])));
+        continue;
+      }
+
+      const rowBusinessIndex = firstRow.columns.indexOf("business_id");
+      if (rowBusinessIndex >= 0) {
+        rowsByTable.set(name, rows.filter(row => row.values[rowBusinessIndex] !== null && allowedIds.has(row.values[rowBusinessIndex])));
+        continue;
+      }
+
+      if (name === "order_adjustment_audit") {
+        const rowOrderIndex = firstRow.columns.indexOf("order_id");
+        rowsByTable.set(name, rowOrderIndex < 0 ? [] : rows.filter(row => selectedOrderIds.has(row.values[rowOrderIndex])));
+        continue;
+      }
+
+      // The system support account is global rather than business-owned. Keep it so
+      // Production support sign-in remains available; do not copy live support sessions.
+      if (name === "support_users") {
+        rowsByTable.set(name, rows);
+        if (rows.length) systemTablesIncluded.push(name);
+      }
+    }
+  }
+
+  const includedCountsByBusiness = {};
+  const includedBusinessIds = new Set();
+  for (const [name, rows] of rowsByTable.entries()) {
+    for (const row of rows) {
+      const idIndex = name === "businesses" ? row.columns.indexOf("id") : row.columns.indexOf("business_id");
+      if (idIndex < 0 || row.values[idIndex] === null) continue;
+      const id = row.values[idIndex];
+      includedBusinessIds.add(id);
+      includedCountsByBusiness[id] = (includedCountsByBusiness[id] || 0) + 1;
+    }
+  }
+
   const statements = [
-    "-- Full public-table snapshot generated from the PostgreSQL COPY data.",
-    "-- Import only into the separate cafe-pos-full-dev D1 staging database.",
+    businessIds
+      ? "-- Business-scoped snapshot for business IDs " + businessIds.join(", ") + ", generated from PostgreSQL COPY data."
+      : "-- Full public-table snapshot generated from the PostgreSQL COPY data.",
+    businessIds
+      ? "-- Includes only selected businesses, their order-adjustment audit rows, and global support_users."
+      : "-- Import only into the separate cafe-pos-full-dev D1 staging database.",
     "-- Integers/decimals/booleans are converted to SQLite-compatible values.",
     "-- Large text/JSON values are split into bounded inserts, then restored exactly.",
     ""
@@ -602,12 +698,21 @@ function exportCopyData(source, tables, tableOrder) {
   return {
     sql: statements.join("\n") + "\n",
     manifest: {
-      scope: "all public tables in the supplied PostgreSQL backup",
+      scope: businessIds ? "selected business IDs plus required global support account" : "all public tables in the supplied PostgreSQL backup",
       publicTableCount: tables.size,
       totalRows,
       tables: Object.fromEntries([...rowsByTable.entries()].map(([name, rows]) => [name, rows.length])),
-      businessIds: Object.keys(countsByBusiness).map(Number).sort((a, b) => a - b),
-      businessScopedRowsByBusinessId: countsByBusiness,
+      businessIds: [...includedBusinessIds].map(Number).sort((a, b) => a - b),
+      ...(businessIds ? {
+        selectedBusinessIds: businessIds,
+        sourceBusinessIds: [...new Set([
+          ...Object.keys(sourceBusinessScopedRowsByBusinessId).map(Number),
+          ...sourceBusinessIdsFromBusinessRows
+        ])].sort((a, b) => a - b),
+        sourceBusinessScopedRowsByBusinessId,
+        systemTablesIncluded
+      } : {}),
+      businessScopedRowsByBusinessId: includedCountsByBusiness,
       importTableOrder: tableOrder,
       largeValuesChunked: restoreLargeValues.length
     }
@@ -625,24 +730,26 @@ function main() {
   const tables = parsePublicTables(source);
   const order = topologicalTableOrder(tables);
   const indexes = parseIndexes(source, tables);
-  const exported = exportCopyData(source, tables, order);
+  const exported = exportCopyData(source, tables, order, args.businessIds || null);
   exported.manifest.indexCount = indexes.length;
   exported.manifest.uniqueConstraintCount = [...tables.values()].reduce((sum, table) => sum + table.uniqueConstraints.length, 0);
   exported.manifest.checkConstraintCount = [...tables.values()].reduce((sum, table) => sum + table.checkConstraints.length, 0);
 
-  writeFile(path.resolve(args["schema-output"]), renderSchema(tables, indexes));
   writeFile(path.resolve(args["data-output"]), exported.sql);
   writeFile(path.resolve(args["manifest-output"]), JSON.stringify(exported.manifest, null, 2) + "\n");
-  writeFile(path.resolve(path.join(path.dirname(args["manifest-output"]), "..", "migrations", "0001_public_schema.sql")), renderSchema(tables, indexes, false));
-  writeFile(path.resolve(path.join(path.dirname(args["manifest-output"]), "..", "migrations", "0002_public_constraints.sql")), renderSupplementalConstraints(tables));
+  if (!args.dataOnly) {
+    writeFile(path.resolve(args["schema-output"]), renderSchema(tables, indexes));
+    writeFile(path.resolve(path.join(path.dirname(args["manifest-output"]), "..", "migrations", "0001_public_schema.sql")), renderSchema(tables, indexes, false));
+    writeFile(path.resolve(path.join(path.dirname(args["manifest-output"]), "..", "migrations", "0002_public_constraints.sql")), renderSupplementalConstraints(tables));
+  }
 
-  console.log("Full public database export generated.");
+  console.log(args.businessIds ? "Business-scoped public database export generated." : "Full public database export generated.");
   console.log("Tables: " + exported.manifest.publicTableCount + "; rows: " + exported.manifest.totalRows + ".");
   console.log("Businesses with business-scoped data: " + exported.manifest.businessIds.join(", ") + ".");
   console.log("D1 table indexes included: " + indexes.length + ".");
   console.log("Unique constraints included: " + [...tables.values()].reduce((sum, table) => sum + table.uniqueConstraints.length, 0) + ".");
   console.log("CHECK constraints preserved: " + [...tables.values()].reduce((sum, table) => sum + table.checkConstraints.length, 0) + ".");
-  console.log("Schema, data, and counts written to the requested local output paths.");
+  console.log(args.dataOnly ? "Scoped data and counts written; schema and migration files were left untouched." : "Schema, data, and counts written to the requested local output paths.");
   console.log("Generated data contains business and customer records; keep it local and out of source control.");
 }
 

@@ -279,6 +279,14 @@ export async function createOpenOrder(request, env, businessId, bridgeClaims) {
     const channel = channels.find((entry) => entry.key === channelKey);
     if (!channel || (channel.orderType !== orderType && channel.qrMenu !== true)) throw failure(400, "Choose an active sale channel that matches this order type.");
     const billingRules = await resolveBillingRules(env, businessId, settings, body, channel.key);
+    const discountOverride = body.discountOverride === true || body.discount_override === true;
+    const chargeOverride = body.chargeOverride === true || body.charge_override === true;
+    if (discountOverride && bridgeClaims.can_override_discount !== true) throw failure(403, "You do not have permission to override discounts.");
+    if (chargeOverride && bridgeClaims.can_override_charge !== true) throw failure(403, "You do not have permission to override charges.");
+    if (discount > 0 && !billingRules.discountAdjustmentId && !billingRules.marketingDealId
+      && (!discountOverride || bridgeClaims.can_override_discount !== true)) throw failure(403, "Manual discounts require the Override Discount permission.");
+    if (serviceCharge > 0 && !billingRules.chargeAdjustmentId
+      && (!chargeOverride || bridgeClaims.can_override_charge !== true)) throw failure(403, "Manual charges require the Override Charge permission.");
 
     const inputItems = body.items.map((source) => {
       const menuId = Number(source?.menuId ?? source?.menu_id ?? source?.id);
@@ -543,6 +551,17 @@ export async function updateOpenOrder(request, env, businessId, bridgeClaims, or
       chargeAdjustmentId: order.charge_adjustment_id,
       chargeAdjustmentName: order.charge_adjustment_name,
     });
+    const discountOverride = body.discountOverride === true || body.discount_override === true;
+    const chargeOverride = body.chargeOverride === true || body.charge_override === true;
+    if (discountOverride && bridgeClaims.can_override_discount !== true) throw failure(403, "You do not have permission to override discounts.");
+    if (chargeOverride && bridgeClaims.can_override_charge !== true) throw failure(403, "You do not have permission to override charges.");
+    const oldManualDiscount = Math.max(0, Number(order.discount || 0) - oldItemDiscountTotal);
+    if (!billingRules.discountAdjustmentId && !billingRules.marketingDealId
+      && Math.abs(discount - oldManualDiscount) > 0.009
+      && (!discountOverride || bridgeClaims.can_override_discount !== true)) throw failure(403, "Changing a manual discount requires the Override Discount permission.");
+    if (!billingRules.chargeAdjustmentId
+      && Math.abs(serviceCharge - Number(order.service_charge || 0)) > 0.009
+      && (!chargeOverride || bridgeClaims.can_override_charge !== true)) throw failure(403, "Changing a manual charge requires the Override Charge permission.");
 
     const inputItems = body.items.map((source) => {
       const menuId = Number(source?.menuId ?? source?.menu_id ?? source?.id);
@@ -810,6 +829,16 @@ export async function cancelOrder(request, env, businessId, bridgeClaims, orderI
     ).bind(orderId, businessId).first();
     if (!order) throw failure(404, "Order not found.");
     if (String(order.status || "").toLowerCase() === "cancelled") throw failure(409, "This order has already been cancelled.");
+    const kotRows = await env.DB.prepare(
+      "SELECT id, status, quantity, cancelled_quantity FROM kot WHERE order_id = ? AND business_id = ? AND quantity > 0 ORDER BY id LIMIT 501"
+    ).bind(orderId, businessId).all();
+    const kotSnapshot = (kotRows.results || []).map((row) => ({
+      id: Number(row.id),
+      status: String(row.status || "Pending"),
+      quantity: Math.max(0, Number(row.quantity) || 0),
+      cancelled_quantity: Math.max(0, Number(row.cancelled_quantity) || 0),
+    }));
+    if (kotSnapshot.length > 500) throw failure(409, "This order has too many kitchen rows to save a safe restore snapshot.");
     const settingsRow = await env.DB.prepare("SELECT settings FROM app_settings WHERE business_id = ? LIMIT 1").bind(businessId).first();
     const settings = parseJson(settingsRow?.settings, {});
     const reasons = Array.isArray(settings.cancellationReasons)
@@ -820,10 +849,14 @@ export async function cancelOrder(request, env, businessId, bridgeClaims, orderI
     const activityEvent = wasClosed ? "Order voided" : "Order cancelled";
     const statements = [
       env.DB.prepare(
+        "INSERT INTO order_cancellation_snapshots (business_id, order_id, previous_status, kot_snapshot) " +
+        "SELECT ?, id, ?, ? FROM orders WHERE id = ? AND business_id = ? AND LOWER(COALESCE(status, '')) = LOWER(?)"
+      ).bind(businessId, String(order.status || "Pending"), JSON.stringify(kotSnapshot), orderId, businessId, String(order.status || "Pending")),
+      env.DB.prepare(
         "UPDATE orders SET status = 'Cancelled', cancellation_reason = ?, cancelled_by_user_id = ?, " +
         "cancelled_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP " +
-        "WHERE id = ? AND business_id = ? AND LOWER(COALESCE(status, '')) <> 'cancelled'"
-      ).bind(reason, Number(bridgeClaims.sub), orderId, businessId),
+        "WHERE id = ? AND business_id = ? AND LOWER(COALESCE(status, '')) = LOWER(?)"
+      ).bind(reason, Number(bridgeClaims.sub), orderId, businessId, String(order.status || "Pending")),
       env.DB.prepare(
         "UPDATE kot SET status = 'Cancelled', cancelled_quantity = cancelled_quantity + quantity, quantity = 0 " +
         "WHERE order_id = ? AND business_id = ? AND quantity > 0 AND changes() = 1"
@@ -845,13 +878,108 @@ export async function cancelOrder(request, env, businessId, bridgeClaims, orderI
         orderId, activityEvent, "Reason: " + reason + (wasClosed ? ". Closed bill voided." : "."), businessId, Number(bridgeClaims.sub), Number(bridgeClaims.sub), businessId, orderId, businessId
       ),
     ];
-    if (order.order_type !== "Dine-in" || !order.table_number) statements.splice(2, 1);
+    if (order.order_type !== "Dine-in" || !order.table_number) statements.splice(3, 1);
     const results = await env.DB.batch(statements);
-    if (Number(results?.[0]?.meta?.changes || 0) !== 1) throw failure(409, "This order changed before it could be cancelled.");
+    if (Number(results?.[1]?.meta?.changes || 0) !== 1) throw failure(409, "This order changed before it could be cancelled.");
     const savedOrder = await env.DB.prepare("SELECT * FROM orders WHERE id = ? AND business_id = ? LIMIT 1").bind(orderId, businessId).first();
     return { status: 200, success: true, order: savedOrder };
   } catch (error) {
     return { status: Number(error?.status) || 500, error: error?.status ? error.message : "D1 order cancellation failed." };
+  }
+}
+
+export async function restoreCancelledOrder(env, businessId, bridgeClaims, orderId, body = {}) {
+  if (!bridgeClaims || bridgeClaims.scope !== "orders.restore" || Number(bridgeClaims.business_id) !== businessId
+      || !Number.isSafeInteger(Number(bridgeClaims.sub)) || Number(bridgeClaims.sub) <= 0) {
+    return { status: 403, error: "A signed order-restore permission is required." };
+  }
+  try {
+    const restoreCancelled = body.restoreCancelled === true || body.restore_cancelled === true;
+    const restoreVoided = body.restoreVoided === true || body.restore_voided === true;
+    if (restoreCancelled === restoreVoided) throw failure(400, "Choose either Uncancel or Unvoid for this order.");
+
+    const actor = await env.DB.prepare(
+      "SELECT u.active, u.is_blocked, u.is_owner, u.permissions_override, p.name AS profile_name, " +
+      "COALESCE(u.permissions_override, p.permissions, '{}') AS permissions " +
+      "FROM app_users u LEFT JOIN access_profiles p ON p.id = u.profile_id AND p.business_id = u.business_id " +
+      "WHERE u.id = ? AND u.business_id = ? LIMIT 1"
+    ).bind(Number(bridgeClaims.sub), businessId).first();
+    if (!actor || Number(actor.active) !== 1 || Number(actor.is_blocked) === 1) {
+      throw failure(403, "Only an active admin can restore this order.");
+    }
+    const owner = Number(actor.is_owner) === 1;
+    const admin = owner || String(actor.profile_name || "").trim().toLowerCase() === "admin";
+    if (!admin) throw failure(403, "Only an admin can restore cancelled or voided orders.");
+    const permissions = parseJson(actor.permissions, {});
+    const featurePermission = restoreVoided ? "pos_feature.unvoid_sale" : "pos_feature.uncancel_sale";
+    const ownerDefaults = owner && actor.permissions_override == null;
+    if (!ownerDefaults && permissions?.[featurePermission] !== true) {
+      throw failure(403, "Your admin access profile needs the restore permission enabled.");
+    }
+
+    const order = await env.DB.prepare(
+      "SELECT id, status, order_type, table_number FROM orders WHERE id = ? AND business_id = ? LIMIT 1"
+    ).bind(orderId, businessId).first();
+    if (!order) throw failure(404, "Order not found.");
+    if (String(order.status || "").toLowerCase() !== "cancelled") {
+      throw failure(409, "Only a cancelled or voided order can be restored.");
+    }
+    const snapshot = await env.DB.prepare(
+      "SELECT id, previous_status, kot_snapshot FROM order_cancellation_snapshots " +
+      "WHERE business_id = ? AND order_id = ? AND restored_at IS NULL ORDER BY id DESC LIMIT 1"
+    ).bind(businessId, orderId).first();
+    if (!snapshot) throw failure(409, "This order has no saved restore snapshot. It was cancelled before restore support was enabled.");
+
+    const previousStatus = String(snapshot.previous_status || "");
+    const wasVoided = previousStatus.toLowerCase() === "completed";
+    if (restoreVoided !== wasVoided) throw failure(400, wasVoided ? "Use Unvoid to restore this closed bill." : "Use Uncancel to restore this open order.");
+    if (!["Open", "Pending", "Preparing", "Ready", "Completed"].includes(previousStatus)) {
+      throw failure(409, "The saved order status cannot be restored safely.");
+    }
+    const kotSnapshot = parseJson(snapshot.kot_snapshot, []);
+    if (!Array.isArray(kotSnapshot) || kotSnapshot.length > 500) throw failure(409, "The saved kitchen snapshot is invalid.");
+    const activityEvent = wasVoided ? "Order unvoided" : "Order uncancelled";
+    const statements = [
+      env.DB.prepare(
+        "UPDATE orders SET status = ?, cancellation_reason = NULL, cancelled_by_user_id = NULL, cancelled_at = NULL, " +
+        "updated_at = CURRENT_TIMESTAMP WHERE id = ? AND business_id = ? AND LOWER(COALESCE(status, '')) = 'cancelled' " +
+        "AND EXISTS (SELECT 1 FROM order_cancellation_snapshots s WHERE s.id = ? AND s.business_id = ? AND s.order_id = ? AND s.restored_at IS NULL)"
+      ).bind(previousStatus, orderId, businessId, Number(snapshot.id), businessId, orderId),
+      env.DB.prepare(
+        "UPDATE kot AS k SET status = json_extract(saved.value, '$.status'), " +
+        "quantity = CAST(json_extract(saved.value, '$.quantity') AS INTEGER), " +
+        "cancelled_quantity = CAST(json_extract(saved.value, '$.cancelled_quantity') AS INTEGER) " +
+        "FROM json_each(?) AS saved WHERE k.id = CAST(json_extract(saved.value, '$.id') AS INTEGER) " +
+        "AND k.order_id = ? AND k.business_id = ? AND EXISTS " +
+        "(SELECT 1 FROM orders o WHERE o.id = ? AND o.business_id = ? AND o.status = ?)"
+      ).bind(JSON.stringify(kotSnapshot), orderId, businessId, orderId, businessId, previousStatus),
+      env.DB.prepare(
+        "UPDATE order_cancellation_snapshots SET restored_at = CURRENT_TIMESTAMP WHERE id = ? AND business_id = ? " +
+        "AND order_id = ? AND restored_at IS NULL AND EXISTS " +
+        "(SELECT 1 FROM orders WHERE id = ? AND business_id = ? AND status = ?)"
+      ).bind(Number(snapshot.id), businessId, orderId, orderId, businessId, previousStatus),
+      env.DB.prepare(
+        "INSERT INTO order_activity (order_id, event_type, description, actor, business_id, actor_user_id) " +
+        "SELECT ?, ?, ?, COALESCE(u.display_name, u.username, 'Staff'), ?, ? FROM app_users u " +
+        "WHERE u.id = ? AND u.business_id = ? AND EXISTS " +
+        "(SELECT 1 FROM orders WHERE id = ? AND business_id = ? AND status = ?)"
+      ).bind(orderId, activityEvent, `Order restored to ${previousStatus}.`, businessId, Number(bridgeClaims.sub), Number(bridgeClaims.sub), businessId, orderId, businessId, previousStatus),
+    ];
+    if (order.order_type === "Dine-in" && order.table_number) {
+      statements.push(env.DB.prepare(
+        "UPDATE restaurant_tables SET status = CASE WHEN EXISTS (SELECT 1 FROM orders o WHERE o.business_id = ? " +
+        "AND o.order_type = 'Dine-in' AND o.table_number = restaurant_tables.table_number " +
+        "AND o.status NOT IN ('Completed', 'Cancelled')) THEN 'Occupied' ELSE 'Available' END " +
+        "WHERE business_id = ? AND table_number = ? AND EXISTS " +
+        "(SELECT 1 FROM orders WHERE id = ? AND business_id = ? AND status = ?)"
+      ).bind(businessId, businessId, String(order.table_number), orderId, businessId, previousStatus));
+    }
+    const results = await env.DB.batch(statements);
+    if (Number(results?.[0]?.meta?.changes || 0) !== 1) throw failure(409, "This order changed before it could be restored.");
+    const restoredOrder = await env.DB.prepare("SELECT * FROM orders WHERE id = ? AND business_id = ? LIMIT 1").bind(orderId, businessId).first();
+    return { status: 200, success: true, restored: true, order: restoredOrder };
+  } catch (error) {
+    return { status: Number(error?.status) || 500, error: error?.status ? error.message : "D1 order restore failed." };
   }
 }
 

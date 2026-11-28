@@ -145,6 +145,7 @@ let currentCustomers = [];
 let currentReservations = [];
 let reservationAutoRefreshTimer = null;
 let billingAdjustments = [];
+let billingOverrideBaseline = { discount: null, charge: null };
 let currentPayments = [];
 let accessUsers = [];
 let accessProfiles = [];
@@ -740,6 +741,9 @@ function hasFeaturePermission(featureKey) {
     if (currentUser.is_owner === true && currentUser.permissions_override === null) return true;
     const key = String(featureKey || "").startsWith("pos_feature.") ? String(featureKey) : accessFeaturePermissionKey(featureKey);
     return currentUser.permissions?.[key] === true;
+}
+function isAdminPOSUser(){
+    return currentUser?.is_owner === true || String(currentUser?.profile_name || "").trim().toLocaleLowerCase() === "admin";
 }
 window.loginDeviceRegistered = false;
 window.setLoginDeviceRegistrationState = function (registered) {
@@ -2211,6 +2215,50 @@ function marketingDiscountPlan(rule, lines) {
     return { discount: discounts.reduce((sum, amount) => sum + amount, 0), discountBase, discounts };
 }
 
+function billingOverrideInputValue(kind){
+    return String(document.getElementById(kind === "discount" ? "billingDiscountOverride" : "billingChargeOverride")?.value || "").trim();
+}
+
+function billingOverrideChanged(kind){
+    const raw = billingOverrideInputValue(kind);
+    const selectedRule = document.getElementById(kind === "discount" ? "billingDiscountSelect" : "billingChargeSelect")?.value || "";
+    const current = raw === "" ? null : Number(raw);
+    const baseline = billingOverrideBaseline[kind];
+    // A typed amount takes precedence over the selected reusable rule, so it
+    // must still be permission-checked even while that rule's select has a value.
+    if (current === null && selectedRule) return false;
+    if (baseline === null || baseline === undefined) return current !== null;
+    if (current === null) return true;
+    return !Number.isFinite(current) || Math.abs(current - Number(baseline)) > 0.009;
+}
+
+function configureBillingOverrideInputs(){
+    const discountAllowed = hasFeaturePermission("override_discount");
+    const chargeAllowed = hasFeaturePermission("override_charge");
+    const discountWrap = document.getElementById("billingDiscountOverrideWrap");
+    const chargeWrap = document.getElementById("billingChargeOverrideWrap");
+    if (discountWrap) discountWrap.hidden = !discountAllowed;
+    if (chargeWrap) chargeWrap.hidden = !chargeAllowed;
+    const discountInput = document.getElementById("billingDiscountOverride");
+    const chargeInput = document.getElementById("billingChargeOverride");
+    if (discountInput) discountInput.readOnly = !discountAllowed;
+    if (chargeInput) chargeInput.readOnly = !chargeAllowed;
+}
+
+function onBillingDiscountRuleChanged(){
+    const input = document.getElementById("billingDiscountOverride");
+    if (input) input.value = "";
+    updateCart();
+    updateBillingAdjustmentSummary();
+}
+
+function onBillingChargeRuleChanged(){
+    const input = document.getElementById("billingChargeOverride");
+    if (input) input.value = "";
+    updateCart();
+    updateBillingAdjustmentSummary();
+}
+
 function getBillingBreakdown() {
     const discountId = document.getElementById("billingDiscountSelect")?.value || "";
     const chargeId = document.getElementById("billingChargeSelect")?.value || "";
@@ -2231,10 +2279,16 @@ function getBillingBreakdown() {
     const itemDiscounts = lines.map(line => getCartItemDiscountAmount(line.item));
     const itemDiscount = itemDiscounts.reduce((sum, amount) => sum + amount, 0);
     const remainingLines = lines.map((line, index) => ({ ...line, net: Math.max(0, line.net - itemDiscounts[index]) }));
-    const discountPlan = marketingDiscountPlan(discountRule, remainingLines);
+    const discountOverrideRaw = billingOverrideInputValue("discount");
+    const hasManualDiscount = discountOverrideRaw !== "";
+    const manualDiscountValue = hasManualDiscount && Number.isFinite(Number(discountOverrideRaw)) ? Math.max(0, Number(discountOverrideRaw)) : 0;
+    const effectiveDiscountRule = hasManualDiscount
+        ? { kind: "discount", calculation: "fixed", value: manualDiscountValue, name: "Manual discount" }
+        : discountRule;
+    const discountPlan = marketingDiscountPlan(effectiveDiscountRule, remainingLines);
     const orderDiscount = discountPlan.discount;
     const discount = itemDiscount + orderDiscount;
-    const marketingEligibility = discountRule?.source === "marketing"
+    const marketingEligibility = !hasManualDiscount && discountRule?.source === "marketing"
         ? marketingDealCartEligibility(discountRule, remainingLines)
         : null;
     const marketingDealApplied = Boolean(marketingEligibility?.eligible && orderDiscount > 0);
@@ -2262,7 +2316,12 @@ function getBillingBreakdown() {
 
     const taxable = Math.max(0, subtotal - discount);
     let serviceCharge = 0;
-    if (chargeRule) {
+    const chargeOverrideRaw = billingOverrideInputValue("charge");
+    const hasManualCharge = chargeOverrideRaw !== "";
+    const manualChargeValue = hasManualCharge && Number.isFinite(Number(chargeOverrideRaw)) ? Math.max(0, Number(chargeOverrideRaw)) : 0;
+    if (hasManualCharge) {
+        serviceCharge = manualChargeValue;
+    } else if (chargeRule) {
         serviceCharge = chargeRule.calculation === "percent"
             ? taxable * Math.max(0, Number(chargeRule.value || 0)) / 100
             : Math.max(0, Number(chargeRule.value || 0));
@@ -2281,12 +2340,14 @@ function getBillingBreakdown() {
     return {
         subtotal, discount, orderDiscount, itemDiscount, itemDiscounts, serviceCharge, gst, inclusiveTax, exclusiveTax,
         total, unroundedTotal, roundingAdjustment: total - unroundedTotal, roundingMode, taxable, gstRate: null, taxesByRate, taxBreakdown,
-        discountId: discountRule?.source === "marketing" ? null : discountRule?.id || null,
-        chargeId: chargeRule?.id || null,
-        discountName: discountRule?.source === "marketing" ? (marketingDealApplied ? String(discountRule.name || "") : "") : (discountRule?.name || (itemDiscount>0?"Item discounts":"")),
-        chargeName: chargeRule?.name || "",
-        marketingDealId: marketingDealApplied ? String(discountRule.id) : null,
-        marketingDealName: marketingDealApplied ? String(discountRule.name || "") : ""
+        discountId: hasManualDiscount || discountRule?.source === "marketing" ? null : discountRule?.id || null,
+        chargeId: hasManualCharge ? null : chargeRule?.id || null,
+        discountName: hasManualDiscount ? "Manual discount" : discountRule?.source === "marketing" ? (marketingDealApplied ? String(discountRule.name || "") : "") : (discountRule?.name || (itemDiscount>0?"Item discounts":"")),
+        chargeName: hasManualCharge ? "Manual charge" : chargeRule?.name || "",
+        marketingDealId: !hasManualDiscount && marketingDealApplied ? String(discountRule.id) : null,
+        marketingDealName: !hasManualDiscount && marketingDealApplied ? String(discountRule.name || "") : "",
+        discountOverride: billingOverrideChanged("discount"),
+        chargeOverride: billingOverrideChanged("charge")
     };
 }
 
@@ -2599,6 +2660,7 @@ function clearNewOrderDraft() {
     cartItemCancellationReasons = [];
     currentOpenOrderId = null;
     currentOpenOrderData = null;
+    resetBillingOverrideFields();
     const saveButton=document.getElementById("saveOrderBtn");if(saveButton)saveButton.textContent="💾 Save Order";
     const orderBadge=document.getElementById("billingOrderState");if(orderBadge)orderBadge.textContent="";
 
@@ -2615,7 +2677,9 @@ function clearNewOrderDraft() {
         "billingCustomerStateQuick",
         "billingPax",
         "billingDiscountSelect",
-        "billingChargeSelect"
+        "billingChargeSelect",
+        "billingDiscountOverride",
+        "billingChargeOverride"
     ];
     clearFields.forEach(id => {
         const field = document.getElementById(id);
@@ -2630,6 +2694,23 @@ function clearNewOrderDraft() {
     }
     closeBillingCustomerPanel();
     updateCart();
+}
+
+function resetBillingOverrideFields(){
+    billingOverrideBaseline = { discount: null, charge: null };
+    ["billingDiscountOverride","billingChargeOverride"].forEach(id=>{const input=document.getElementById(id);if(input)input.value="";});
+}
+
+function setBillingOverrideFieldsFromOrder(order){
+    const discountInput=document.getElementById("billingDiscountOverride");
+    const chargeInput=document.getElementById("billingChargeOverride");
+    const hasSavedDiscountRule=Boolean(order?.discount_adjustment_id||order?.marketing_deal_id);
+    const manualDiscount=hasSavedDiscountRule?null:Math.max(0,Number(order?.discount||0));
+    const hasSavedChargeRule=Boolean(order?.charge_adjustment_id);
+    const manualCharge=hasSavedChargeRule?null:Math.max(0,Number(order?.service_charge||0));
+    if(discountInput)discountInput.value=manualDiscount>0?manualDiscount.toFixed(2):"";
+    if(chargeInput)chargeInput.value=manualCharge>0?manualCharge.toFixed(2):"";
+    billingOverrideBaseline={discount:manualDiscount>0?manualDiscount:null,charge:manualCharge>0?manualCharge:null};
 }
 async function selectBillingSaleChannel(channelKey) {
     const preferences = getPOSChannelPreferences();
@@ -3635,9 +3716,10 @@ async function completeOrder(paymentMethod, paymentOptions = {}) {
             orderType, saleChannelKey: orderSaleChannelKey, tableNumber, pax: orderType === "Dine-in" ? Number(document.getElementById("billingPax")?.value || 1) : null, subtotal, gst, total, paymentMethod,
             customerId: checkoutCustomerId,
             discount: b.orderDiscount, serviceCharge: b.serviceCharge,
+            discountOverride: b.discountOverride, chargeOverride: b.chargeOverride,
             discountAdjustmentId: b.discountId, chargeAdjustmentId: b.chargeId,
-            discountAdjustmentName: b.discountId ? b.discountName : null,
-            chargeAdjustmentName: b.chargeId ? b.chargeName : null,
+            discountAdjustmentName: b.orderDiscount > 0 ? b.discountName || null : null,
+            chargeAdjustmentName: b.serviceCharge > 0 ? b.chargeName || null : null,
             marketingDealId: b.marketingDealId, marketingDealName: b.marketingDealName,
             notes: document.getElementById("billingOrderNotes")?.value.trim() || null,
             items: cart.map(item => ({ menuId: item.id, variantId: item.variantId || null, name: item.name, price: item.price, basePrice: item.basePrice ?? item.price, options: item.options || [], quantity: item.quantity, unit: item.unit, taxRate: item.taxRate, taxMode: item.taxMode, itemDiscountRuleId: item.itemDiscountRuleId || null })),
@@ -3706,6 +3788,7 @@ async function completeOrder(paymentMethod, paymentOptions = {}) {
         cartItemCancellationReasons = [];
         currentOpenOrderId = null;
         currentOpenOrderData = null;
+        resetBillingOverrideFields();
         const tableInput = document.getElementById("tableNumber");
         if (tableInput) tableInput.value = "";
         updateCart();
@@ -3827,10 +3910,12 @@ async function saveOpenOrder() {
                     customerId: safeBillingCustomerId(billingCustomer?.id ?? (openOrderId ? openOrderData?.order?.customer_id : null)),
                     discount: b.orderDiscount,
                     serviceCharge: b.serviceCharge,
+                    discountOverride: b.discountOverride,
+                    chargeOverride: b.chargeOverride,
                     discountAdjustmentId: b.discountId,
                     chargeAdjustmentId: b.chargeId,
-                    discountAdjustmentName: b.discountId ? b.discountName : null,
-                    chargeAdjustmentName: b.chargeId ? b.chargeName : null,
+                    discountAdjustmentName: b.orderDiscount > 0 ? b.discountName || null : null,
+                    chargeAdjustmentName: b.serviceCharge > 0 ? b.chargeName || null : null,
                     marketingDealId: b.marketingDealId,
                     marketingDealName: b.marketingDealName,
                     notes: orderNotes || null,
@@ -3843,6 +3928,7 @@ async function saveOpenOrder() {
             cartItemCancellationReasons = [];
             currentOpenOrderId = null;
             currentOpenOrderData = null;
+            resetBillingOverrideFields();
             updateCart();
             await loadTables(); await updateDashboard(); await updateOrdersTable();
             const savedStatus = String(result.order.status || "").toLowerCase();
@@ -3859,9 +3945,10 @@ async function saveOpenOrder() {
                 gst: b.gst, total: b.total, paymentMethod: null,
                 customerId: safeBillingCustomerId(billingCustomer?.id),
                 discount: b.orderDiscount, serviceCharge: b.serviceCharge,
+                discountOverride: b.discountOverride, chargeOverride: b.chargeOverride,
                 discountAdjustmentId: b.discountId, chargeAdjustmentId: b.chargeId,
-                discountAdjustmentName: b.discountId ? b.discountName : null,
-                chargeAdjustmentName: b.chargeId ? b.chargeName : null,
+                discountAdjustmentName: b.orderDiscount > 0 ? b.discountName || null : null,
+                chargeAdjustmentName: b.serviceCharge > 0 ? b.chargeName || null : null,
                 marketingDealId: b.marketingDealId,
                 marketingDealName: b.marketingDealName,
                 notes: orderNotes || null,
@@ -3872,6 +3959,7 @@ async function saveOpenOrder() {
         cart = [];
         currentOpenOrderId = null;
         currentOpenOrderData = null;
+        resetBillingOverrideFields();
         updateCart();
         await loadTables(); await updateDashboard(); await updateOrdersTable();
         showProfileToast("Order saved successfully.");
@@ -3923,6 +4011,7 @@ async function payOpenOrder(orderId) {
         const chargeSelect = document.getElementById("billingChargeSelect");
         if (discountSelect) discountSelect.value = order.marketing_deal_id ? `marketing:${order.marketing_deal_id}` : order.discount_adjustment_id ? String(order.discount_adjustment_id) : "";
         if (chargeSelect) chargeSelect.value = order.charge_adjustment_id ? String(order.charge_adjustment_id) : "";
+        setBillingOverrideFieldsFromOrder(order);
 
         const n = document.getElementById("billingCustomerNameQuick");
         const p = document.getElementById("billingCustomerPhoneQuick");
@@ -5027,6 +5116,11 @@ async function viewOrder(orderId) {
             const status = String(order.status || "").toLowerCase();
             const closed = status === "completed";
             const cancelled = status === "cancelled";
+            const voidedOrder = String(order.cancellation_event_type || "").toLowerCase() === "order voided";
+            const restorePermission = voidedOrder ? "unvoid_sale" : "uncancel_sale";
+            const restoreSnapshotAvailable = order.restore_available === true || Number(order.restore_available) === 1;
+            const canRestore = cancelled && restoreSnapshotAvailable && isAdminPOSUser() && hasFeaturePermission(restorePermission);
+            const restoreLabel = voidedOrder ? "Unvoid order" : "Uncancel order";
             const canEdit = closed
                 ? (order.bill_printed_at ? hasPermission("orders", "edit_after_print") || hasPermission("orders", "edit_closed") : hasPermission("orders", "edit_closed"))
                 : !cancelled && (hasPermission("orders", "edit_open") || hasPermission("orders", "edit"));
@@ -5045,6 +5139,7 @@ async function viewOrder(orderId) {
                 canTakePayment && (!isQrOrder || closed) ? `<button type="button" role="menuitem" onclick="closeOrderDetailsMenu();payOpenOrder(${orderIdValue})">💳 Take payment</button>` : "",
                 canEdit ? `<button type="button" role="menuitem" onclick="closeOrderDetailsMenu();editOpenOrder(${orderIdValue})">✎ Edit order</button>` : "",
                 canCancel ? `<button type="button" role="menuitem" class="danger" onclick="closeOrderDetailsMenu();cancelOrder(${orderIdValue})">${closed ? "Void order" : "Cancel order"}</button>` : "",
+                canRestore ? `<button type="button" role="menuitem" onclick="closeOrderDetailsMenu();restoreCancelledOrder(${orderIdValue},${voidedOrder})">↶ ${restoreLabel}</button>` : "",
                 `<button type="button" role="menuitem" onclick="closeOrderDetailsMenu();printCurrentOrder()">🖨️ Print bill</button>`
             ].filter(Boolean);
             const editButton = document.getElementById("orderDetailsEditButton");
@@ -5211,6 +5306,24 @@ async function submitCancelOrder() {
     } finally {
         if (confirmButton) confirmButton.disabled = false;
     }
+}
+
+async function restoreCancelledOrder(orderId, isVoided){
+    const permission=isVoided?"unvoid_sale":"uncancel_sale";
+    if(!isAdminPOSUser())return alert("Only an admin can restore cancelled or voided orders.");
+    if(!hasFeaturePermission(permission))return alert("Your admin access profile needs the "+(isVoided?"Unvoid Sale":"Uncancel Sale")+" permission enabled.");
+    const order=currentOrders.find(entry=>Number(entry.id)===Number(orderId));
+    const orderLabel=order?.order_number||("#"+orderId);
+    const action=isVoided?"unvoid":"uncancel";
+    if(!confirm(`${isVoided?"Unvoid":"Uncancel"} order ${orderLabel}? Its saved status and kitchen tickets will be restored.`))return;
+    try{
+        await api(`/orders/${Number(orderId)}`,{method:"PUT",body:JSON.stringify(isVoided?{restoreVoided:true}:{restoreCancelled:true})});
+        await updateOrdersTable();
+        await loadTables();
+        if(hasPermission("dashboard","view"))await updateDashboard();
+        if(window.selectedOrderId===Number(orderId))await viewOrder(Number(orderId));
+        showProfileToast(isVoided?"Voided order restored.":"Cancelled order restored.");
+    }catch(error){alert(error.message||`Could not ${action} this order.`);}
 }
 
 
@@ -8049,6 +8162,7 @@ const ACCESS_FEATURE_PERMISSIONS = [
     ["order_reprint", "Order Reprint", "Printing"],
     ["override_batch_selection_in_pos", "Override Batch Selection in POS", "Menu"],
     ["override_discount", "Override Discount", "Billing"],
+    ["override_charge", "Override Charge", "Billing"],
     ["pos_preferences", "Pos Preferences", "Settings"],
     ["record_payment_and_settle_bill", "Record payment and settle bill", "Payments"],
     ["record_payment_and_settle_order", "Record payment and settle order", "Payments"],
@@ -8540,6 +8654,7 @@ function setCartItemDiscount(index,ruleId){
 }
 
 function openBillingAdjustmentsDialog(){
+    configureBillingOverrideInputs();
     updateBillingAdjustmentSummary();
     const dialog=document.getElementById("billingAdjustmentsDialog");
     if(dialog)dialog.style.display="flex";
@@ -8552,6 +8667,10 @@ function clearBillingAdjustmentsDialog(){
     const charge=document.getElementById("billingChargeSelect");
     if(discount)discount.value="";
     if(charge)charge.value="";
+    const discountOverride=document.getElementById("billingDiscountOverride");
+    const chargeOverride=document.getElementById("billingChargeOverride");
+    if(discountOverride)discountOverride.value="";
+    if(chargeOverride)chargeOverride.value="";
     cart.forEach(item=>{item.itemDiscountRuleId=null;});
     updateCart();
     updateBillingAdjustmentSummary();
@@ -8567,23 +8686,27 @@ function updateBillingAdjustmentSummary(){
     const eligibility=selectedDeal?marketingDealCartEligibility(selectedDeal):null;
     const discount=getSelectedBillingAdjustment(discountId);
     const charge=getSelectedBillingAdjustment(document.getElementById("billingChargeSelect")?.value||"");
-    const dealSummary=selectedDeal
+    const discountOverride=billingOverrideInputValue("discount");
+    const chargeOverride=billingOverrideInputValue("charge");
+    const dealSummary=discountOverride!==""
+        ? `Manual discount: ${money(Number(discountOverride)||0)}`
+        : selectedDeal
         ? (unavailableReason?`Unavailable: ${selectedDeal.name}`:eligibility?.eligible?`Discount: ${selectedDeal.name}`:`Deal criteria pending: ${selectedDeal.name}`)
         : discount?`Discount: ${discount.name}`:"";
     const itemDiscountCount=cart.filter(item=>getCartItemDiscountAmount(item)>0).length;
-    const summary=[dealSummary,itemDiscountCount?`Item discounts: ${itemDiscountCount}`:"",charge?`Charge: ${charge.name}`:""].filter(Boolean).join(" · ")||"No adjustments selected";
+    const summary=[dealSummary,itemDiscountCount?`Item discounts: ${itemDiscountCount}`:"",chargeOverride!==""?`Manual charge: ${money(Number(chargeOverride)||0)}`:charge?`Charge: ${charge.name}`:""].filter(Boolean).join(" · ")||"No adjustments selected";
     setText("billingAdjustmentsSummary",summary);
     const ruleText=rule=>rule?`${rule.name} · ${rule.calculation==="percent"||rule.valueType==="percentage"?`${Number(rule.value||0)}%`:money(rule.value)}`:"";
     const help=document.getElementById("billingDiscountRuleHelp");
-    let helpText=discount?ruleText(discount):"No discount selected.";
+    let helpText=discountOverride!==""?`Manual discount · ${money(Number(discountOverride)||0)} (fixed amount)`:discount?ruleText(discount):"No discount selected.";
     let helpState="";
-    if(selectedDeal){
+    if(selectedDeal&&discountOverride===""){
         if(unavailableReason){helpText=`Cannot apply this deal: ${unavailableReason}.`;helpState="is-warning";}
         else if(eligibility?.eligible){helpText="Eligible — all required items are in this order.";helpState="is-success";}
         else{helpText=`Not eligible yet. ${(eligibility?.messages||[]).join(" ")}`;helpState="is-warning";}
     }
     if(help){help.textContent=helpText;help.classList.toggle("is-warning",helpState==="is-warning");help.classList.toggle("is-success",helpState==="is-success");}
-    setText("billingChargeRuleHelp",charge?ruleText(charge):"No charge selected.");
+    setText("billingChargeRuleHelp",chargeOverride!==""?`Manual charge · ${money(Number(chargeOverride)||0)} (fixed amount)`:charge?ruleText(charge):"No charge selected.");
     const applyButton=document.getElementById("billingAdjustmentApplyButton");
     if(applyButton){
         const blocked=Boolean(selectedDeal&&(unavailableReason||!eligibility?.eligible));
@@ -8641,6 +8764,7 @@ async function editOpenOrder(orderId) {
         const cs=document.getElementById("billingChargeSelect");
         if(ds) ds.value=data.order.marketing_deal_id ? `marketing:${data.order.marketing_deal_id}` : data.order.discount_adjustment_id ? String(data.order.discount_adjustment_id) : "";
         if(cs) cs.value=data.order.charge_adjustment_id ? String(data.order.charge_adjustment_id) : "";
+        setBillingOverrideFieldsFromOrder(data.order);
         const n=document.getElementById("billingCustomerNameQuick"); if(n)n.value=data.order.customer_name||"";
         const p=document.getElementById("billingCustomerPhoneQuick"); if(p)p.value=data.order.customer_phone||"";
         const e=document.getElementById("billingCustomerEmailQuick"); if(e)e.value=data.order.customer_email||"";
