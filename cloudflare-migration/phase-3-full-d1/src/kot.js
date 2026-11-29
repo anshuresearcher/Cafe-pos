@@ -53,9 +53,32 @@ export async function buildKotStatements(env, businessId, target, { queueDeviceP
   return { statements, ticketNumber };
 }
 
-export async function createKotForOrder(env, businessId, orderId, { queueDevicePrint = true } = {}) {
-  const statements = await buildKotStatements(env, businessId, { orderId }, { queueDevicePrint });
+export async function createKotForOrder(env, businessId, orderId, { queueDevicePrint = true, forcePrint = false } = {}) {
+  const statements = await buildKotStatements(env, businessId, { orderId }, { queueDevicePrint: forcePrint ? false : queueDevicePrint });
   const results = await env.DB.batch(statements.statements);
   const created = Number(results?.[0]?.meta?.changes || 0);
-  return { created, ticketNumber: created ? statements.ticketNumber : null };
+  let queued = false;
+  if (forcePrint) {
+    const host = await env.DB.prepare("SELECT enabled FROM kot_device_print_hosts WHERE business_id = ? LIMIT 1").bind(businessId).first();
+    if (Boolean(host?.enabled)) {
+      const tickets = await env.DB.prepare(
+        "SELECT DISTINCT ticket_number FROM kot WHERE business_id = ? AND order_id = ? ORDER BY ticket_number"
+      ).bind(businessId, orderId).all();
+      const ticketNumbers = (tickets.results || []).map((row) => Number(row.ticket_number)).filter((value) => Number.isSafeInteger(value) && value > 0);
+      if (ticketNumbers.length) {
+        const queueStatements = ticketNumbers.map((ticketNumber) => env.DB.prepare(
+          "INSERT INTO kot_device_print_jobs (business_id, order_id, ticket_number) VALUES (?, ?, ?) " +
+          "ON CONFLICT(business_id, order_id, ticket_number) DO UPDATE SET status = 'pending', attempts = 0, " +
+          "claimed_by_device_id = NULL, lease_until = NULL, next_attempt_at = CURRENT_TIMESTAMP, last_error = NULL, printed_at = NULL " +
+          "WHERE kot_device_print_jobs.status <> 'claimed'"
+        ).bind(businessId, orderId, ticketNumber));
+        await env.DB.batch(queueStatements);
+        const queuedResult = await env.DB.prepare(
+          "SELECT COUNT(*) AS ready FROM kot_device_print_jobs WHERE business_id = ? AND order_id = ? AND status IN ('pending', 'claimed')"
+        ).bind(businessId, orderId).first();
+        queued = Number(queuedResult?.ready || 0) >= ticketNumbers.length;
+      }
+    }
+  }
+  return { created, ticketNumber: created ? statements.ticketNumber : null, queued };
 }

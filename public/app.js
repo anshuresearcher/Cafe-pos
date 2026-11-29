@@ -189,7 +189,7 @@ let appSettings = {
     allowZeroAmount: false, roundTotals: false, totalRoundingMode: "none", logoUrl: "", upiId: "", receiptFont: "Arial", billPrintFontSize: 10, kotPrintFontSize: 12,
     printKitchenOnOrder: false, kotPrintMode: "never", printAllTicketsFromDevice: false, billCopies: 1, enableReceiptSound: false, openingTime: "09:00", closingTime: "23:00",
     defaultOrderType: "Takeaway", allowOrderNotes: true, showItemNotes: true, lowStockThreshold: 5,
-    customerMessage: "Thank you for visiting!", enableNotifications: true, enableKOTSound: true, kotAlertInterval: 5,
+    customerMessage: "Thank you for visiting!", enableNotifications: true, enableKOTSound: true, kotAlertInterval: 10,
     qrCleanTableNotification: true, qrCleanTableSound: true, qrCleanTableBuzzer: false,
     qrCallWaiterNotification: true, qrCallWaiterSound: true, qrCallWaiterBuzzer: false,
     sessionTimeout: 12, auditLog: false,
@@ -1045,6 +1045,9 @@ function applyPermissionsToUI(){
         const module=button.dataset.posFlowPage==="new-order"?"new_order":button.dataset.posFlowPage==="table-view"?"tables":"orders";
         button.hidden=!hasPermission(module,"view");
     });
+
+    const billingKotButton=document.getElementById("billingKotBtn");
+    if(billingKotButton)billingKotButton.hidden=!hasPermission("kitchen","print")||appSettings.kotEnabled===false;
 
     const loyaltySection = document.getElementById("loyalty");
     const loyaltyCard = document.getElementById("marketingLoyaltyFeatureCard");
@@ -3849,7 +3852,8 @@ async function completeOrder(paymentMethod, paymentOptions = {}) {
         }
     }
 }
-async function saveOpenOrder() {
+async function saveOpenOrder(options = {}) {
+    const manualKotPrint = options?.manualKotPrint === true;
     if (!cart.length) return alert("Please add at least one item to save the order.");
     const invalidOpenItem = cart.find(item => item.isOpenItem && (!String(item.name || "").trim() || !Number.isFinite(Number(item.price)) || Number(item.price) < 0));
     if (invalidOpenItem) return alert("Enter a valid name and price for each open item.");
@@ -3933,8 +3937,9 @@ async function saveOpenOrder() {
             await loadTables(); await updateDashboard(); await updateOrdersTable();
             const savedStatus = String(result.order.status || "").toLowerCase();
             showProfileToast(savedStatus === "completed" ? "Bill changes saved successfully." : "Order saved successfully.");
-            if (appSettings.kotEnabled !== false && orderKotPrintMode === "save") Promise.resolve().then(() => printKOT(result.order.id,undefined,undefined,{auto:true})).catch(error => console.warn("Kitchen ticket print failed:", error));
-            return;
+            if (manualKotPrint) await printBillingKOTForOrder(result.order.id,options.printWindow||null);
+            else if (appSettings.kotEnabled !== false && orderKotPrintMode === "save") Promise.resolve().then(() => printKOT(result.order.id,undefined,undefined,{auto:true})).catch(error => console.warn("Kitchen ticket print failed:", error));
+            return { success: true, orderId: Number(result.order.id) };
         }
 
         const orderNumber = (appSettings.orderPrefix || "ORD-") + Date.now().toString().slice(-8);
@@ -3963,11 +3968,61 @@ async function saveOpenOrder() {
         updateCart();
         await loadTables(); await updateDashboard(); await updateOrdersTable();
         showProfileToast("Order saved successfully.");
-        if (appSettings.kotEnabled !== false && orderKotPrintMode === "save") Promise.resolve().then(() => printKOT(result.order.id,undefined,undefined,{auto:true})).catch(error => console.warn("Kitchen ticket print failed:", error));
+        if (manualKotPrint) await printBillingKOTForOrder(result.order.id,options.printWindow||null);
+        else if (appSettings.kotEnabled !== false && orderKotPrintMode === "save") Promise.resolve().then(() => printKOT(result.order.id,undefined,undefined,{auto:true})).catch(error => console.warn("Kitchen ticket print failed:", error));
+        return { success: true, orderId: Number(result.order.id) };
     } catch (error) {
         console.error(error);
         const isEditingClosedBill = String(openOrderData?.order?.status || "").toLowerCase() === "completed";
         alert((isEditingClosedBill ? "Failed to save bill changes: " : "Failed to save open order: ") + error.message);
+        return { success: false, error };
+    }
+}
+
+async function printBillingKOTForOrder(orderId,printWindow=null){
+    const id=Number(orderId);
+    try{
+        if(!Number.isSafeInteger(id)||id<=0)throw new Error("Save the order before printing its KOT.");
+        if(appSettings.kotEnabled===false)throw new Error("KOT printing is disabled in Settings.");
+        const result=await api(`/orders/${id}/kot`,{method:"POST",body:JSON.stringify({forcePrint:true})});
+        if(result?.queued){
+            if(printWindow&&!printWindow.closed)printWindow.close();
+            showProfileToast("KOT queued for counter printing.");
+            return result;
+        }
+        const printed=await printKOT(id,undefined,undefined,{printWindow});
+        if(printWindow&&!printWindow.closed&&!printed?.printWindowOpen)printWindow.close();
+        return printed;
+    }catch(error){
+        if(printWindow&&!printWindow.closed)printWindow.close();
+        console.error("Billing KOT print failed:",error);
+        alert("Unable to print KOT: "+(error.message||"Please check the printer and try again."));
+        return {success:false,error};
+    }
+}
+
+async function printBillingKOT(){
+    if(!hasPermission("kitchen","print"))return alert("You do not have permission to print KOT tickets.");
+    if(appSettings.kotEnabled===false)return alert("KOT printing is disabled in Settings.");
+    const button=document.getElementById("billingKotBtn");
+    if(button?.disabled)return;
+    if(button)button.disabled=true;
+    const printWindow=window.open("","_blank","width=420,height=700");
+    if(printWindow){
+        printWindow.document.write("<!doctype html><title>Preparing KOT</title><body style='font:16px Arial;padding:24px'>Preparing kitchen ticket…</body>");
+        printWindow.document.close();
+    }
+    try{
+    if(cart.length){
+        const result=await saveOpenOrder({manualKotPrint:true,printWindow});
+        if(!result?.success)return;
+        return;
+    }
+    if(!currentOpenOrderId)return alert("Add items to the bill or open a saved order before printing its KOT.");
+        await printBillingKOTForOrder(currentOpenOrderId,printWindow);
+    }finally{
+        if(printWindow&&!printWindow.closed)printWindow.close();
+        if(button)button.disabled=false;
     }
 }
 
@@ -7061,7 +7116,7 @@ function startKOTAlertPolling(){
     stopKOTAlertPolling();
     kotAlertBusy=false;kotNotificationCursor=null;kotActivityNotificationCursor=null;
     if(!currentUser || !hasPermission("kitchen","view")) return;
-    const interval=Math.min(60000,Math.max(3000,(Number(appSettings.kotAlertInterval)||5)*1000));
+    const interval=Math.min(60000,Math.max(10000,(Number(appSettings.kotAlertInterval)||10)*1000));
     // Seed the latest business cursors, then poll only for new arrivals so UI filters do not disable alerts.
     pollKOTAlerts();
     kotAlertTimer=setInterval(pollKOTAlerts,interval);
@@ -7372,6 +7427,7 @@ async function printKOT(orderId, onlyGroupId, ticketNumber, options={}){
             if(appSettings.printAllTicketsFromDevice)return {success:true,queued:true};
         }catch(_){/* If the optional print-routing endpoint is unavailable, keep existing local printing. */}
     }
+    let usedPrintWindow=false;
     try{
         let tickets=await api(`/kot?orderId=${encodeURIComponent(Number(orderId))}&print=1`);
         if (ticketNumber !== undefined) tickets = tickets.filter(ticket => Number(ticket.ticket_number || 1) === Number(ticketNumber));
@@ -7427,15 +7483,17 @@ async function printKOT(orderId, onlyGroupId, ticketNumber, options={}){
                 await sendBluetoothPrinterText({...assignedPrinter,name:printerName,bluetooth_name:assignedPrinter?.bluetooth_name||first.printer_bluetooth_name,service_uuid:assignedPrinter?.service_uuid||first.printer_service_uuid,characteristic_uuid:assignedPrinter?.characteristic_uuid||first.printer_characteristic_uuid},text,true,{fontSize:kotFontSize,bold:true});
             }else{
                 if(options.auto||options.quiet)throw new Error("No printer is assigned to this KOT group and no usable default printer is available.");
-                const win=window.open("","_blank","width=420,height=700");
+                const win=options.printWindow&&!options.printWindow.closed?options.printWindow:window.open("","_blank","width=420,height=700");
                 if(!win)return alert("Please allow pop-ups to print KOT.");
+                usedPrintWindow=true;
                 const noteHtml=first.order_notes?'<p class="order-note"><strong>Order note:</strong> '+esc(first.order_notes)+'</p>':'';const rows=groupTickets.map(item=>{const options=formatItemOptionNames(item.options),quantity=Number(item.quantity||0),cancelled=Number(item.cancelled_quantity||0),fullyCancelled=quantity<=0&&cancelled>0;return `<div class="item ${fullyCancelled?"cancelled":""}"><span>${fullyCancelled?`<del>${esc(item.item_name||"Item")}</del>`:esc(item.item_name||"Item")}${options?`<small>${esc(options)}</small>`:""}</span><strong>${cancelled?`<del>(${cancelled})</del> `:""}${quantity>0?`× ${quantity}`:cancelled?"0":"× 0"}</strong></div>`;}).join("");
+                win.document.open();
                 win.document.write(`<!doctype html><html><head><title>KITCHEN ORDER TICKET · #${Number(first.ticket_number||1)}</title><style>body{font:${kotFontSize}px Arial;width:300px;margin:0 auto;padding:15px;color:#111;font-weight:700}h2,.center{text-align:center}.line{border-top:1px dashed;margin:12px 0}.order-note{padding:8px;border:1px dashed #777;font-weight:bold}.item{display:flex;justify-content:space-between;gap:12px;margin:12px 0;font-weight:bold}.item small{display:block;font-weight:bold;margin-top:4px}.item.cancelled{color:#777}.item del{color:#777}.footer{text-align:center;font-weight:bold}</style></head><body><h2>KITCHEN ORDER TICKET</h2><div class="center">Ticket: <b>#${Number(first.ticket_number||1)}</b></div><div class="line"></div><p>Type: ${esc(first.order_type||"-")}<br>Received: <b>${esc(formatKOTAge(ticketTime))}</b><br>${esc(formatPOSDateTime(ticketTime))}</p>${noteHtml}<div class="line"></div>${rows}<div class="line"></div><div class="footer">KITCHEN COPY</div><script>window.onload=()=>window.print()<\/script></body></html>`);
                 win.document.close();
             }
         }
         if(!options.quiet)showProfileToast("KOT sent to the assigned group printers.");
-        return {success:true};
+        return {success:true,printWindowOpen:usedPrintWindow};
     }catch(error){
         if(options.quiet)throw error;
         if(options.auto){showProfileToast("Automatic KOT print failed: "+(error?.message||"Check the printer setup and try again."));return {success:false,error};}
@@ -9546,7 +9604,7 @@ async function loadSettings() {
     setSettingValue("settingOpeningTime", appSettings.openingTime); setSettingValue("settingClosingTime", appSettings.closingTime); setSettingValue("settingDefaultOrderType", appSettings.defaultOrderType);
     setSettingValue("settingAllowOrderNotes", appSettings.allowOrderNotes); setSettingValue("settingShowItemNotes", appSettings.showItemNotes);
     setSettingValue("settingLowStockThreshold", appSettings.lowStockThreshold); setSettingValue("settingCustomerMessage", appSettings.customerMessage);
-    setSettingValue("settingEnableNotifications", appSettings.enableNotifications); setSettingValue("settingEnableKOTSound", appSettings.enableKOTSound); setSettingValue("settingKOTAlertInterval", appSettings.kotAlertInterval);
+    setSettingValue("settingEnableNotifications", appSettings.enableNotifications); setSettingValue("settingEnableKOTSound", appSettings.enableKOTSound); setSettingValue("settingKOTAlertInterval", Math.min(60, Math.max(10, Number(appSettings.kotAlertInterval) || 10)));
     setSettingValue("settingQrCleanTableNotification", appSettings.qrCleanTableNotification !== false);
     setSettingValue("settingQrCleanTableSound", appSettings.qrCleanTableSound !== false);
     setSettingValue("settingQrCleanTableBuzzer", appSettings.qrCleanTableBuzzer === true);
@@ -9672,7 +9730,7 @@ async function saveSettings() {
         enableReceiptSound: readSettingValue("settingEnableReceiptSound"),
         openingTime: readSettingValue("settingOpeningTime") || "09:00", closingTime: readSettingValue("settingClosingTime") || "23:00", defaultOrderType: readSettingValue("settingDefaultOrderType") || "Takeaway",
         allowOrderNotes: readSettingValue("settingAllowOrderNotes"), showItemNotes: readSettingValue("settingShowItemNotes"), lowStockThreshold: Number(readSettingValue("settingLowStockThreshold")) || 0,
-        customerMessage: readSettingValue("settingCustomerMessage") || "Thank you for visiting!", enableNotifications: readSettingValue("settingEnableNotifications"), enableKOTSound: readSettingValue("settingEnableKOTSound"), kotAlertInterval: Math.min(60, Math.max(3, Number(readSettingValue("settingKOTAlertInterval")) || 5)),
+        customerMessage: readSettingValue("settingCustomerMessage") || "Thank you for visiting!", enableNotifications: readSettingValue("settingEnableNotifications"), enableKOTSound: readSettingValue("settingEnableKOTSound"), kotAlertInterval: Math.min(60, Math.max(10, Number(readSettingValue("settingKOTAlertInterval")) || 10)),
         qrCleanTableNotification: readSettingValue("settingQrCleanTableNotification") !== false,
         qrCleanTableSound: readSettingValue("settingQrCleanTableSound") !== false,
         qrCleanTableBuzzer: readSettingValue("settingQrCleanTableBuzzer") === true,
@@ -9748,7 +9806,7 @@ function resetSettings() {
         allowZeroAmount: false, roundTotals: false, totalRoundingMode: "none", logoUrl: "", upiId: "", receiptFont: "Arial", billPrintFontSize: 10, kotPrintFontSize: 12,
         printKitchenOnOrder: false, kotPrintMode: "never", billCopies: 1, enableReceiptSound: false, openingTime: "09:00", closingTime: "23:00",
         defaultOrderType: "Takeaway", allowOrderNotes: true, showItemNotes: true, lowStockThreshold: 5, customerInfoRequirements: {}, tableAreas: normalizeTableAreas(appSettings.tableAreas), menuAccounts: normalizeMenuAccounts(appSettings.menuAccounts),
-        customerMessage: "Thank you for visiting!", enableNotifications: true, enableKOTSound: true, kotAlertInterval: 5,
+        customerMessage: "Thank you for visiting!", enableNotifications: true, enableKOTSound: true, kotAlertInterval: 10,
         qrCleanTableNotification: true, qrCleanTableSound: true, qrCleanTableBuzzer: false,
         qrCallWaiterNotification: true, qrCallWaiterSound: true, qrCallWaiterBuzzer: false,
         sessionTimeout: 12, auditLog: false,
@@ -12976,7 +13034,7 @@ function startQrTableServiceAlerts(){
     document.addEventListener("pointerdown",primeKOTAlertAudio,{once:true,capture:true});
     document.addEventListener("keydown",primeKOTAlertAudio,{once:true,capture:true});
     pollQrTableServiceAlerts();
-    posQrServiceRequestTimer=setInterval(pollQrTableServiceAlerts,5000);
+    posQrServiceRequestTimer=setInterval(pollQrTableServiceAlerts,10000);
 }
 function stopQrTableServiceAlerts(){
     posQrServiceRequestGeneration++;
@@ -13114,7 +13172,7 @@ function startPOSQrOrderAlerts(){
         window.__qrKitchenAlertAudioUnlockListener=true;
     }
     pollPOSQrOrderAlerts();
-    posQrOrderAlertTimer=setInterval(pollPOSQrOrderAlerts,5000);
+    posQrOrderAlertTimer=setInterval(pollPOSQrOrderAlerts,10000);
 }
 function stopPOSQrOrderAlerts(){
     if(posQrOrderAlertTimer){clearInterval(posQrOrderAlertTimer);posQrOrderAlertTimer=null;}

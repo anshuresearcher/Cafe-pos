@@ -660,6 +660,7 @@
 
                         <div class="billing-action-row">
                             <button id="saveOrderBtn" class="save-order-btn" type="button" onclick="saveOpenOrder()">💾 Save Order</button>
+                            <button id="billingKotBtn" class="billing-kot-btn" type="button" onclick="printBillingKOT()" hidden>🖨️ KOT</button>
                             <button class="pay-btn" type="button" onclick="openPayment()">💳 Proceed to Payment</button>
                         </div>
                     </aside>
@@ -1815,7 +1816,7 @@
                 <div class="form-group"><label>Low Stock Threshold (future inventory)</label><input id="settingLowStockThreshold" type="number" min="0" value="5"></div>
                 <div class="form-group"><label>Customer Display Message</label><input id="settingCustomerMessage" placeholder="Thank you for visiting!"></div>
                 <div class="settings-options"><label><input type="checkbox" id="settingEnableNotifications"> Enable operational notifications</label><label><input type="checkbox" id="settingEnableKOTSound"> KOT alert sound (Kitchen users)</label></div>
-                <div class="form-group"><label>KOT Alert Check Interval (seconds)</label><input id="settingKOTAlertInterval" type="number" min="3" max="60" value="5"></div>
+                <div class="form-group"><label>KOT Alert Check Interval (seconds)</label><input id="settingKOTAlertInterval" type="number" min="10" max="60" value="10"></div>
                 <section class="qr-service-alert-settings" aria-labelledby="qrServiceAlertSettingsTitle">
                     <div class="qr-service-alert-heading"><span class="eyebrow">GUEST QR MENU</span><h4 id="qrServiceAlertSettingsTitle">Table service alerts</h4><p>Choose POS notifications, Hindi voice with buzzer, or buzzer sound only for each guest request.</p></div>
                     <div class="qr-service-alert-grid">

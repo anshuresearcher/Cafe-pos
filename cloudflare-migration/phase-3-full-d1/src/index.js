@@ -1840,11 +1840,18 @@ async function handleQrOrderNotifications(url, env, businessId) {
     "SELECT (SELECT COALESCE(MAX(id), 0) FROM orders WHERE business_id = ?) AS latest_order_id, " +
     "(SELECT COALESCE(MAX(id), 0) FROM order_activity WHERE business_id = ?) AS latest_activity_id"
   ).bind(businessId, businessId).first();
-  const newOrders = (await env.DB.prepare(
-    "SELECT id, order_number, table_number, total, created_at FROM orders WHERE business_id = ? " +
-    "AND (public_tracking_token IS NOT NULL OR order_number LIKE 'QR-%') " +
-    "AND ((? IS NOT NULL AND id > ?) OR (? IS NULL AND LOWER(COALESCE(status, '')) IN ('pending', 'preparing'))) ORDER BY id"
-  ).bind(businessId, afterId, afterId, afterId).all()).results || [];
+  const newOrders = afterId === null
+    ? (await env.DB.prepare(
+      "SELECT id, order_number, table_number, total, created_at FROM orders WHERE business_id = ? " +
+      "AND (public_tracking_token IS NOT NULL OR order_number LIKE 'QR-%') " +
+      "AND LOWER(COALESCE(status, '')) IN ('pending', 'preparing') ORDER BY id"
+    ).bind(businessId).all()).results || []
+    : Number(latest?.latest_order_id || 0) > afterId
+      ? (await env.DB.prepare(
+        "SELECT id, order_number, table_number, total, created_at FROM orders WHERE business_id = ? AND id > ? " +
+        "AND (public_tracking_token IS NOT NULL OR order_number LIKE 'QR-%') ORDER BY id"
+      ).bind(businessId, afterId).all()).results || []
+      : [];
   const activityRows = afterActivityId === null ? [] : (await env.DB.prepare(
     "SELECT a.id AS activity_id, a.event_type, o.id, o.order_number, o.table_number, o.total, o.status, o.updated_at, o.public_tracking_token " +
     "FROM order_activity a JOIN orders o ON o.id = a.order_id AND o.business_id = a.business_id " +
@@ -3162,6 +3169,21 @@ async function handle(request, env) {
     if (scope === "my-orders" && !fromDate && !toDate) {
       fromDate = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
     }
+    const orderFilters = ["o.business_id = ?"];
+    const orderBindings = [businessId];
+    if (scope === "table") orderFilters.push("LOWER(COALESCE(o.status, '')) NOT IN ('completed', 'cancelled')");
+    if (fromDate) {
+      orderFilters.push("o.created_at >= datetime(?, '-05:30')");
+      orderBindings.push(fromDate + " 00:00:00");
+    }
+    if (toDate) {
+      orderFilters.push("o.created_at < datetime(?, '+1 day', '-05:30')");
+      orderBindings.push(toDate + " 00:00:00");
+    }
+    if (updatedAfter) {
+      orderFilters.push("COALESCE(o.updated_at, o.created_at) >= datetime(?)");
+      orderBindings.push(updatedAfter);
+    }
     const result = await env.DB.prepare(
       "SELECT o.id, o.business_id, o.order_number, o.order_type, o.table_number, o.subtotal, o.gst, o.total, " +
       "o.payment_method, o.status, o.created_at, o.updated_at, o.customer_id, o.discount, o.service_charge, " +
@@ -3171,13 +3193,9 @@ async function handle(request, env) {
       "CASE WHEN LOWER(COALESCE(o.payment_method, '')) LIKE '%non-chargeable%' THEN 0 " +
       "ELSE MAX(0, o.total - COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.order_id = o.id AND p.business_id = o.business_id AND p.payment_status = 'Success'), 0)) END AS amount_due " +
       "FROM orders o LEFT JOIN customers c ON c.id = o.customer_id AND c.business_id = o.business_id " +
-      "WHERE o.business_id = ? " +
-      "AND (? <> 'table' OR LOWER(COALESCE(o.status, '')) NOT IN ('completed', 'cancelled')) " +
-      "AND (? = '' OR date(datetime(o.created_at, '+05:30')) >= date(?)) " +
-      "AND (? = '' OR date(datetime(o.created_at, '+05:30')) <= date(?)) " +
-      "AND (? = '' OR datetime(COALESCE(o.updated_at, o.created_at)) >= datetime(?)) " +
-      "ORDER BY o.created_at DESC, o.id DESC LIMIT ? OFFSET ?"
-    ).bind(businessId, scope, fromDate, fromDate, toDate, toDate, updatedAfter, updatedAfter, page.limit + 1, page.offset).all();
+      "WHERE " + orderFilters.join(" AND ") +
+      " ORDER BY o.created_at DESC, o.id DESC LIMIT ? OFFSET ?"
+    ).bind(...orderBindings, page.limit + 1, page.offset).all();
     return pagedJson(result.results || [], page, (row) => {
       const amountCollected = Number(row.amount_collected || 0);
       const amountDue = Number(row.amount_due || 0);
@@ -3452,7 +3470,9 @@ export class OrderCoordinator {
       : operation === "complete-order"
         ? await completeOrder(this.env, businessId, orderId, claims)
         : operation === "create-kot"
-          ? { status: 200, success: true, ...(await createKotForOrder(this.env, businessId, orderId)) }
+          ? { status: 200, success: true, ...(await createKotForOrder(this.env, businessId, orderId, {
+              forcePrint: payload.body?.forcePrint === true,
+            })) }
         : operation === "update-qr-status"
           ? await updateQrOrderStatus(this.env, businessId, claims, orderId, payload.body)
         : operation === "update-kot-status"

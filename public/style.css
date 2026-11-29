@@ -1685,6 +1685,11 @@ body{
 .billing-action-row .pay-btn{
   box-shadow:0 5px 12px rgba(17,24,39,.14);
 }
+.billing-action-row{grid-template-columns:1fr 1fr 1.45fr}
+.billing-kot-btn{min-height:50px;border:1px solid #cbd5e1;border-radius:10px;background:#eef6f4;color:#123c37;padding:10px 12px;font-weight:700;cursor:pointer;white-space:nowrap}
+.billing-kot-btn:hover{background:#dff0ec}
+.billing-kot-btn:disabled{opacity:.6;cursor:wait}
+@media(max-width:700px){.billing-action-row{grid-template-columns:1fr 1fr}.billing-action-row .pay-btn{grid-column:1/-1}}
 
 /* Hide only the obsolete visible table <select> while retaining its value/API use. */
 #tableArea > label,

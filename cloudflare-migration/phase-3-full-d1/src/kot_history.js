@@ -55,7 +55,7 @@ export async function handleKotTickets(env, businessId, url) {
        FROM kot k JOIN orders o ON k.order_id=o.id AND k.business_id=o.business_id
        LEFT JOIN kot_groups kg ON kg.id=k.kot_group_id AND kg.business_id=o.business_id
        LEFT JOIN printers p ON p.id=kg.printer_id AND p.business_id=o.business_id
-       WHERE o.business_id=? AND o.id=? AND datetime(k.created_at)>=datetime(?) AND datetime(k.created_at)<datetime(?)
+       WHERE k.business_id=? AND k.order_id=? AND k.created_at>=datetime(?) AND k.created_at<datetime(?)
        ORDER BY k.created_at DESC,k.id DESC`
     ).bind(businessId, orderId, bounds.start, bounds.end).all();
     return json(result.results || []);
@@ -67,7 +67,7 @@ export async function handleKotTickets(env, businessId, url) {
       `SELECT ${ITEM_FIELDS},kg.name AS kot_group_name,kg.station AS kot_group_station,${ORDER_FIELDS}
        FROM kot k JOIN orders o ON k.order_id=o.id AND k.business_id=o.business_id
        LEFT JOIN kot_groups kg ON kg.id=k.kot_group_id AND kg.business_id=o.business_id
-       WHERE o.business_id=? AND datetime(k.created_at)>=datetime(?) AND datetime(k.created_at)<datetime(?)
+       WHERE k.business_id=? AND k.created_at>=datetime(?) AND k.created_at<datetime(?)
        ORDER BY k.created_at DESC,k.id DESC`
     ).bind(businessId, bounds.start, bounds.end).all();
     return json(result.results || []);
@@ -83,7 +83,7 @@ export async function handleKotTickets(env, businessId, url) {
   const result = await env.DB.prepare(`
     WITH ticket_keys AS (
       SELECT order_id,ticket_number,MAX(created_at) AS page_created_at,MAX(id) AS page_id
-      FROM kot WHERE business_id=? AND datetime(created_at)>=datetime(?) AND datetime(created_at)<datetime(?)
+      FROM kot WHERE business_id=? AND created_at>=datetime(?) AND created_at<datetime(?)
       GROUP BY order_id,ticket_number
     ), ticket_batch AS (
       SELECT order_id,ticket_number,page_created_at,page_id FROM ticket_keys
@@ -95,7 +95,7 @@ export async function handleKotTickets(env, businessId, url) {
     ), page_items AS (
       SELECT ${ITEM_FIELDS},kg.name AS kot_group_name,kg.station AS kot_group_station,${ORDER_FIELDS}
       FROM ticket_page page JOIN kot k ON k.business_id=? AND k.order_id=page.order_id AND k.ticket_number=page.ticket_number
-       AND datetime(k.created_at)>=datetime(?) AND datetime(k.created_at)<datetime(?)
+       AND k.created_at>=datetime(?) AND k.created_at<datetime(?)
       JOIN orders o ON o.id=k.order_id AND o.business_id=?
       LEFT JOIN kot_groups kg ON kg.id=k.kot_group_id AND kg.business_id=?
     )
