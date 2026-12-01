@@ -1014,13 +1014,17 @@ async function assertActiveDeviceAndLicense(deviceId, expectedBusinessId = null)
 }
 
 function permissionForRequest(req) {
-    const path = req.path;
+    const rawPath = String(req.path || "");
+    const path = rawPath.startsWith("/api/") ? rawPath.slice(4) : rawPath;
     const method = req.method.toUpperCase();
     const restoreBody = req.body && typeof req.body === "object" ? req.body : {};
     if (/^\/orders\/\d+$/.test(path) && ["PUT", "PATCH"].includes(method) &&
         (restoreBody.restoreCancelled === true || restoreBody.restore_cancelled === true || restoreBody.restoreVoided === true || restoreBody.restore_voided === true)) {
         return "orders.view";
     }
+    if (path === '/auth/me' && method === 'GET') return 'auth.session';
+    if (path === '/auth/heartbeat' && method === 'GET') return 'auth.session';
+    if (path === '/notifications/stream-ticket' && method === 'POST') return 'notifications.connect';
     if (path.startsWith('/auth/')) return null;
     if (path === '/d1-staging/menu' || path === '/d1-staging/menu/categories') return 'menu.view';
     if (path === '/d1-staging/business') return 'settings.view';
@@ -1326,7 +1330,9 @@ async function requireAuth(req, res, next) {
             const required = permissionForRequest(req);
             if (!required) return res.status(403).json({ error: 'Permission denied: no permission mapping exists for this endpoint' });
             const permissions = user.permissions && typeof user.permissions === "object" ? user.permissions : {};
-            const hasRequestedPermission = required === "notifications.catchup"
+            const hasRequestedPermission = ["auth.session", "notifications.connect"].includes(required)
+                ? true
+                : required === "notifications.catchup"
                 ? ["orders.view", "kitchen.view", "qr_service_requests.view", "reservations.view"].some(key => permissions[key] === true)
                 : required === "orders.cancel"
                 ? ["orders.edit_open", "orders.edit", "orders.cancel_closed"].some(key => permissions[key] === true)
