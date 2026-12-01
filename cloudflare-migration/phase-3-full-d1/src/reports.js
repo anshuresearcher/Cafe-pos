@@ -197,14 +197,19 @@ export async function handleDashboardStats(env, businessId) {
              datetime('now', '+05:30', 'start of day', '+1 day', '-05:30') AS day_end
     )
     SELECT
-      COALESCE(SUM(CASE WHEN o.status = 'Completed' AND datetime(o.created_at) >= bounds.day_start AND datetime(o.created_at) < bounds.day_end THEN o.total ELSE 0 END), 0) AS todaySales,
-      SUM(CASE WHEN datetime(o.created_at) >= bounds.day_start AND datetime(o.created_at) < bounds.day_end THEN 1 ELSE 0 END) AS todayOrders,
-      SUM(CASE WHEN LOWER(COALESCE(o.status, '')) NOT IN ('completed', 'cancelled', '') THEN 1 ELSE 0 END) AS pendingOrders,
-      (SELECT COUNT(*) FROM customers WHERE business_id = ?) AS customers,
-      COUNT(*) AS totalOrders,
-      COALESCE(SUM(CASE WHEN o.status = 'Completed' THEN o.total ELSE 0 END), 0) AS totalRevenue
-    FROM orders o CROSS JOIN bounds WHERE o.business_id = ?
-  `).bind(businessId, businessId).first();
+      (SELECT COALESCE(SUM(o.total), 0) FROM orders o CROSS JOIN bounds
+        WHERE o.business_id = b.id AND o.status = 'Completed'
+          AND datetime(o.created_at) >= bounds.day_start AND datetime(o.created_at) < bounds.day_end) AS todaySales,
+      (SELECT COUNT(*) FROM orders o CROSS JOIN bounds
+        WHERE o.business_id = b.id AND datetime(o.created_at) >= bounds.day_start AND datetime(o.created_at) < bounds.day_end) AS todayOrders,
+      (SELECT COUNT(*) FROM orders o
+        WHERE o.business_id = b.id AND lower(coalesce(o.status, '')) NOT IN ('completed', 'cancelled', '')) AS pendingOrders,
+      COALESCE(t.customer_count, 0) AS customers,
+      COALESCE(t.total_orders, 0) AS totalOrders,
+      COALESCE(t.total_revenue, 0) AS totalRevenue
+    FROM businesses b LEFT JOIN dashboard_business_totals t ON t.business_id = b.id
+    WHERE b.id = ? LIMIT 1
+  `).bind(businessId).first();
   return response({
     todaySales: Number(row?.todaySales || 0), todayOrders: Number(row?.todayOrders || 0),
     pendingOrders: Number(row?.pendingOrders || 0), customers: Number(row?.customers || 0),

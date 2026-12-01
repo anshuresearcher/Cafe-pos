@@ -86,6 +86,8 @@ function handleAutomaticLogout(message = "Your session has expired. Please login
     stopDashboardAutoRefresh();
     stopReservationAutoRefresh();
     stopPOSQrOrderAlerts?.();
+    if (typeof stopQrTableServiceAlerts === "function") stopQrTableServiceAlerts();
+    if (typeof stopRealtimeNotificationStream === "function") stopRealtimeNotificationStream();
 
     if (typeof stopKOTAlertPolling === "function") {
         stopKOTAlertPolling();
@@ -138,6 +140,7 @@ let tableViewOrderMenuDismissListener = null;
 let tableViewOrdersLoadError = false;
 let tableViewAreaFilter = "all";
 let dashboardAutoRefreshTimer = null;
+let dashboardLastAutoRefreshAt = 0;
 let currentMenu = [];
 let menuCatalogCacheState = null;
 let menuCatalogCacheRevision = 0;
@@ -973,7 +976,7 @@ async function loginUser(event) {
         await startAuthenticatedApp(); if(currentUser?.business_name) showProfileToast("Welcome to " + currentUser.business_name + "!");
     }catch(e){if(box) box.textContent=e.message;}
 }
-async function logoutUser(){clearSessionExpiryTimer();stopSessionHeartbeat();stopDashboardAutoRefresh();stopReservationAutoRefresh();closeProfilePanel();stopKOTAlertPolling();stopCounterKOTPrintAgent();stopPOSQrOrderAlerts();stopQrTableServiceAlerts();kotAlertInitialized=false;knownPendingKOTIds=new Set();pendingKOTAlertSounds=0;pendingQrAlertSounds=0;try{await api("/auth/logout",{method:"POST"});}catch(_){} authToken="";currentUser=null;currentDevice=null;currentLicense=null;sessionStorage.removeItem("cafeAuthToken");const lp=document.getElementById("loginPassword"); if(lp) lp.value="";document.getElementById("loginScreen")?.style.setProperty("display","flex");loadLoginBusinessWelcome();}
+async function logoutUser(){clearSessionExpiryTimer();stopSessionHeartbeat();stopDashboardAutoRefresh();stopReservationAutoRefresh();closeProfilePanel();stopKOTAlertPolling();stopCounterKOTPrintAgent();stopPOSQrOrderAlerts();stopQrTableServiceAlerts();stopRealtimeNotificationStream();kotAlertInitialized=false;knownPendingKOTIds=new Set();pendingKOTAlertSounds=0;pendingQrAlertSounds=0;try{await api("/auth/logout",{method:"POST"});}catch(_){} authToken="";currentUser=null;currentDevice=null;currentLicense=null;sessionStorage.removeItem("cafeAuthToken");const lp=document.getElementById("loginPassword"); if(lp) lp.value="";document.getElementById("loginScreen")?.style.setProperty("display","flex");loadLoginBusinessWelcome();}
 async function checkSession(){try {
     const r = await api("/auth/me");
 
@@ -7083,23 +7086,177 @@ function inspectNewKOTAlerts(items,incremental=false){
     }
 }
 
-async function pollKOTAlerts(){
-    if(appSettings.kotEnabled === false || !currentUser || !hasPermission("kitchen","view") || kotAlertBusy || (document.visibilityState!=="visible"&&!window.cafePOSDesktop)) return;
+let notificationSocket=null;
+let notificationSocketConnected=false;
+let notificationSocketConnecting=false;
+let notificationReconnectTimer=null;
+let notificationCatchupTimer=null;
+let notificationEventCatchupTimer=null;
+let notificationReconnectDelay=1000;
+let notificationCatchupBusy=false;
+let notificationCatchupQueued=false;
+let notificationQueuedChannels=new Set();
+let notificationEventChannels=new Set();
+let notificationCatchupGeneration=0;
+let notificationStreamGeneration=0;
+let notificationLastCatchupAt=0;
+let notificationLastPrintCheckAt=0;
+let notificationVisibilityListenerInstalled=false;
+function notificationCursorStorageKey(name){
+    const businessId=String(currentUser?.business_id||"0"),deviceId=String(currentDevice?.device_id||"default");
+    return `cafe-pos-notification-cursor:${businessId}:${deviceId}:${name}`;
+}
+function loadNotificationCursor(name){
+    try{const raw=localStorage.getItem(notificationCursorStorageKey(name));if(raw===null)return null;const value=Number(raw);return Number.isSafeInteger(value)&&value>=0?value:null;}catch(_){return null;}
+}
+function saveNotificationCursor(name,value){
+    const number=Number(value);if(!Number.isSafeInteger(number)||number<0)return;
+    try{localStorage.setItem(notificationCursorStorageKey(name),String(number));}catch(_){}
+}
+function runNotificationCatchup(force=false,onlyChannels=null){
+    if(!currentUser||(document.visibilityState!=="visible"&&!window.cafePOSDesktop))return;
+    if(notificationCatchupBusy){if(force){notificationCatchupQueued=true;for(const channel of (Array.isArray(onlyChannels)?onlyChannels:["orders","kitchen","service"]))notificationQueuedChannels.add(channel);}return;}
+    const now=Date.now(),interval=notificationSocketConnected?300000:30000;
+    if(!force&&now-notificationLastCatchupAt<interval){
+        if(window.cafePOSDesktop&&now-notificationLastPrintCheckAt>=30000){notificationLastPrintCheckAt=now;pollCounterKOTPrintJobs();}
+        return;
+    }
+    const channels=[];
+    const selectedOnly=Array.isArray(onlyChannels)?new Set(onlyChannels):null;
+    if((!selectedOnly||selectedOnly.has("orders"))&&(hasPermission("orders","view")||hasPermission("kitchen","view")))channels.push("orders");
+    if((!selectedOnly||selectedOnly.has("kitchen"))&&hasPermission("kitchen","view")&&appSettings.kotEnabled!==false)channels.push("kitchen");
+    if((!selectedOnly||selectedOnly.has("service"))&&["qr_service_requests.view","orders.view","tables.view","kitchen.view","new_order.view","dashboard.view"].some(key=>currentUser?.permissions?.[key]===true))channels.push("service");
+    if(!channels.length){notificationLastCatchupAt=now;return;}
+    notificationCatchupBusy=true;
+    const generation=++notificationCatchupGeneration;
+    const sessionKey=[authToken,currentUser?.id,currentUser?.business_id,currentDevice?.device_id].map(value=>String(value||"")).join(":");
+    if(window.cafePOSDesktop)notificationLastPrintCheckAt=now;
+    const params=new URLSearchParams({channels:channels.join(",")});
+    const addCursor=(name,value)=>{const cursor=value??loadNotificationCursor(name);if(cursor!==null&&cursor!==undefined)params.set(name,cursor);};
+    if(channels.includes("service"))addCursor("serviceAfterId",posQrServiceRequestCursor);
+    if(channels.includes("orders")){addCursor("orderAfterId",posQrOrderAlertCursor);addCursor("orderAfterActivityId",posQrOrderActivityCursor);}
+    if(channels.includes("kitchen")){addCursor("kotAfterId",kotNotificationCursor);addCursor("kotAfterActivityId",kotActivityNotificationCursor);}
+    apiWithTimeout("/notifications/catchup?"+params.toString(),15000,{cache:"no-store"}).then(async result=>{
+        const currentSessionKey=[authToken,currentUser?.id,currentUser?.business_id,currentDevice?.device_id].map(value=>String(value||"")).join(":");
+        if(generation!==notificationCatchupGeneration||sessionKey!==currentSessionKey)return;
+        const sessionStillCurrent=()=>generation===notificationCatchupGeneration&&sessionKey===[authToken,currentUser?.id,currentUser?.business_id,currentDevice?.device_id].map(value=>String(value||"")).join(":");
+        if(result?.service){await pollQrTableServiceAlerts(true,result.service);if(!sessionStillCurrent())return;}
+        if(result?.qrOrders){await pollPOSQrOrderAlerts(true,result.qrOrders);if(!sessionStillCurrent())return;}
+        if(result?.kot){await pollKOTAlerts(true,result.kot);if(!sessionStillCurrent())return;}
+        notificationLastCatchupAt=Date.now();
+    }).catch(error=>{
+        if(generation===notificationCatchupGeneration&&currentUser)console.warn("Notification catch-up failed:",error.message);
+    }).finally(()=>{
+        if(generation!==notificationCatchupGeneration)return;
+        notificationCatchupBusy=false;
+        if(notificationCatchupQueued){const queued=[...notificationQueuedChannels];notificationCatchupQueued=false;notificationQueuedChannels.clear();runNotificationCatchup(true,queued);}
+    });
+}
+function handleRealtimeNotificationMessage(raw){
+    let message;try{message=JSON.parse(String(raw||""));}catch(_){return;}
+    if(message?.type!=="pos_event"||Number(message.businessId)!==Number(currentUser?.business_id))return;
+    const channels=new Set(Array.isArray(message.channels)?message.channels.map(String):[]);
+    if(channels.has("service")||channels.has("orders")||channels.has("kitchen")){
+        for(const channel of ["service","orders","kitchen"])if(channels.has(channel))notificationEventChannels.add(channel);
+        if(notificationEventCatchupTimer)clearTimeout(notificationEventCatchupTimer);
+        notificationEventCatchupTimer=setTimeout(()=>{notificationEventCatchupTimer=null;const queued=[...notificationEventChannels];notificationEventChannels.clear();runNotificationCatchup(true,queued);},180);
+    }
+    if(channels.has("orders")){
+        if(hasPermission("orders","view")&&document.getElementById("orders")?.classList.contains("active-page"))updateOrdersTable(true,false);
+        if(hasPermission("dashboard","view")&&document.getElementById("dashboard")?.classList.contains("active-page"))updateDashboard();
+        if(hasPermission("tables","view")&&document.getElementById("table-view")?.classList.contains("active-page"))loadTables();
+    }
+    if(channels.has("print")&&window.cafePOSDesktop)pollCounterKOTPrintJobs();
+    if(channels.has("reservations")&&document.getElementById("reservations")?.classList.contains("active-page")){loadTables();loadReservations();}
+}
+function scheduleNotificationReconnect(){
+    if(notificationReconnectTimer||!currentUser||(document.visibilityState!=="visible"&&!window.cafePOSDesktop))return;
+    const delay=notificationReconnectDelay;notificationReconnectDelay=Math.min(30000,notificationReconnectDelay*2);
+    notificationReconnectTimer=setTimeout(()=>{notificationReconnectTimer=null;startRealtimeNotificationStream();},delay);
+}
+async function startRealtimeNotificationStream(){
+    if(!currentUser||notificationSocket||notificationSocketConnecting||(document.visibilityState!=="visible"&&!window.cafePOSDesktop))return;
+    if(typeof WebSocket!=="function")return;
+    notificationSocketConnecting=true;
+    const generation=++notificationStreamGeneration;
+    const sessionKey=[authToken,currentUser?.id,currentUser?.business_id,currentDevice?.device_id].map(value=>String(value||"")).join(":");
+    try{
+        const ticket=await apiWithTimeout("/notifications/stream-ticket",10000,{method:"POST",body:JSON.stringify({})});
+        const currentSessionKey=[authToken,currentUser?.id,currentUser?.business_id,currentDevice?.device_id].map(value=>String(value||"")).join(":");
+        if(generation!==notificationStreamGeneration)return;
+        if(!currentUser||sessionKey!==currentSessionKey){notificationSocketConnecting=false;return;}
+        if(!ticket?.url||!ticket?.ticket){notificationSocketConnecting=false;runNotificationCatchup(true);return;}
+        const socket=new WebSocket(String(ticket.url),["slash-pos-v1",`ticket.${ticket.ticket}`]);
+        notificationSocket=socket;
+        socket.onopen=()=>{
+            if(notificationSocket!==socket)return;
+            notificationSocketConnecting=false;notificationSocketConnected=true;notificationReconnectDelay=1000;
+            runNotificationCatchup(true);
+        };
+        socket.onmessage=event=>{if(notificationSocket===socket)handleRealtimeNotificationMessage(event.data);};
+        socket.onerror=()=>{try{socket.close();}catch(_){}};
+        socket.onclose=()=>{
+            if(notificationSocket!==socket)return;
+            notificationSocket=null;
+            notificationSocketConnecting=false;notificationSocketConnected=false;
+            scheduleNotificationReconnect();
+        };
+    }catch(error){
+        if(generation!==notificationStreamGeneration)return;
+        notificationSocketConnecting=false;
+        runNotificationCatchup(true);
+        if(currentUser&&document.visibilityState==="visible")scheduleNotificationReconnect();
+        if(error?.name!=="AbortError")console.warn("Live notification connection failed:",error?.message||"unavailable");
+    }
+}
+function startNotificationCatchupTimer(){
+    if(notificationCatchupTimer)return;
+    notificationCatchupTimer=setInterval(()=>runNotificationCatchup(false),30000);
+}
+function stopRealtimeNotificationStream(){
+    if(notificationReconnectTimer){clearTimeout(notificationReconnectTimer);notificationReconnectTimer=null;}
+    if(notificationEventCatchupTimer){clearTimeout(notificationEventCatchupTimer);notificationEventCatchupTimer=null;}
+    if(notificationCatchupTimer){clearInterval(notificationCatchupTimer);notificationCatchupTimer=null;}
+    notificationStreamGeneration++;notificationCatchupGeneration++;notificationSocketConnected=false;notificationSocketConnecting=false;notificationCatchupBusy=false;notificationCatchupQueued=false;notificationQueuedChannels.clear();notificationEventChannels.clear();notificationLastCatchupAt=0;
+    const socket=notificationSocket;notificationSocket=null;
+    if(socket){socket.onclose=null;socket.onerror=null;try{socket.close(1000,"Signed out");}catch(_){}}
+}
+function handleNotificationVisibilityChange(){
+    if(document.visibilityState==="visible"){
+        if(currentUser){if(typeof WebSocket==="function")startRealtimeNotificationStream();else runNotificationCatchup(true);}
+    }else if(!window.cafePOSDesktop){
+        if(notificationReconnectTimer){clearTimeout(notificationReconnectTimer);notificationReconnectTimer=null;}
+        const socket=notificationSocket;notificationSocket=null;notificationSocketConnected=false;notificationSocketConnecting=false;
+        if(socket){socket.onclose=null;try{socket.close(1000,"Tab hidden");}catch(_){}}
+    }
+}
+function ensureRealtimeNotificationStream(){
+    startNotificationCatchupTimer();
+    if(!notificationVisibilityListenerInstalled){document.addEventListener("visibilitychange",handleNotificationVisibilityChange);notificationVisibilityListenerInstalled=true;}
+    if(typeof WebSocket!=="function"){runNotificationCatchup(true);return;}
+    startRealtimeNotificationStream();
+}
+
+async function pollKOTAlerts(force=false,suppliedResult=undefined){
+    if(appSettings.kotEnabled === false || !currentUser || !hasPermission("kitchen","view") || kotAlertBusy || (notificationSocketConnected&&!force) || (document.visibilityState!=="visible"&&!window.cafePOSDesktop)) return;
     kotAlertBusy=true;
     try{
         const params=new URLSearchParams();
         if(kotNotificationCursor!==null)params.set("afterId",String(kotNotificationCursor));
         if(kotActivityNotificationCursor!==null)params.set("afterActivityId",String(kotActivityNotificationCursor));
-        const query=params.toString(),result=await apiWithTimeout("/kot/notifications"+(query?"?"+query:""),12000);
+        const query=params.toString(),result=suppliedResult===undefined?await apiWithTimeout("/kot/notifications"+(query?"?"+query:""),12000):suppliedResult;
+        if(!result)return;
         const items=Array.isArray(result.items)?result.items:[];
         if(result.seeded){
             kotNotificationCursor=Number(result.latestKotId||0);
             kotActivityNotificationCursor=Number(result.latestActivityId||0);
+            saveNotificationCursor("kot",kotNotificationCursor);saveNotificationCursor("kot-activity",kotActivityNotificationCursor);
             kotAlertInitialized=true;
             return;
         }
         kotNotificationCursor=Math.max(Number(kotNotificationCursor||0),Number(result.cursorKotId||result.latestKotId||0));
         kotActivityNotificationCursor=Math.max(Number(kotActivityNotificationCursor||0),Number(result.cursorActivityId||result.latestActivityId||0));
+        saveNotificationCursor("kot",kotNotificationCursor);saveNotificationCursor("kot-activity",kotActivityNotificationCursor);
         inspectNewKOTAlerts(items,true);
         if(document.getElementById("kitchen")?.classList.contains("active-page") && kotState.range==="today" && items.length){
             const byId=new Map((kotState.items||[]).map(item=>[Number(item.id),item]));
@@ -7114,12 +7271,10 @@ async function pollKOTAlerts(){
 
 function startKOTAlertPolling(){
     stopKOTAlertPolling();
-    kotAlertBusy=false;kotNotificationCursor=null;kotActivityNotificationCursor=null;
+    kotAlertBusy=false;kotNotificationCursor=loadNotificationCursor("kot");kotActivityNotificationCursor=loadNotificationCursor("kot-activity");
     if(!currentUser || !hasPermission("kitchen","view")) return;
-    const interval=Math.min(60000,Math.max(10000,(Number(appSettings.kotAlertInterval)||10)*1000));
-    // Seed the latest business cursors, then poll only for new arrivals so UI filters do not disable alerts.
-    pollKOTAlerts();
-    kotAlertTimer=setInterval(pollKOTAlerts,interval);
+    // The shared catch-up endpoint loads KOT and the other alert feeds together.
+    ensureRealtimeNotificationStream();
 }
 
 function stopKOTAlertPolling(){
@@ -7150,7 +7305,6 @@ function startCounterKOTPrintAgent(){
     stopCounterKOTPrintAgent();
     if(!window.cafePOSDesktop||!currentUser||!hasPermission("kitchen","print"))return;
     pollCounterKOTPrintJobs();
-    counterKOTPrintTimer=setInterval(pollCounterKOTPrintJobs,3000);
 }
 
 function stopCounterKOTPrintAgent(){
@@ -10383,6 +10537,9 @@ function startDashboardAutoRefresh() {
     stopDashboardAutoRefresh();
     dashboardAutoRefreshTimer = setInterval(() => {
         if (document.visibilityState === "visible" && currentUser && hasPermission("dashboard", "view") && document.getElementById("dashboard")?.classList.contains("active-page")) {
+            const interval=notificationSocketConnected?300000:60000;
+            if(Date.now()-dashboardLastAutoRefreshAt<interval)return;
+            dashboardLastAutoRefreshAt=Date.now();
             updateDashboard().catch(error => console.warn("Dashboard refresh failed:", error.message));
         }
     }, 60000);
@@ -12978,19 +13135,21 @@ function queueQrTableServiceVoice(request){
     };
     speakNext();
 }
-async function pollQrTableServiceAlerts(){
+async function pollQrTableServiceAlerts(force=false,suppliedResult=undefined){
     if(!currentUser){stopQrTableServiceAlerts();return;}
-    if(document.visibilityState!=="visible"||posQrServiceRequestBusy)return;
+    if((document.visibilityState!=="visible"&&!window.cafePOSDesktop)||posQrServiceRequestBusy||(notificationSocketConnected&&!force))return;
     const generation=posQrServiceRequestGeneration,businessId=String(currentUser.business_id||"");
     posQrServiceRequestBusy=true;
     try{
         const query=posQrServiceRequestCursor===null?"":"?afterId="+encodeURIComponent(String(posQrServiceRequestCursor));
-        const result=await apiWithTimeout("/qr-service-requests"+query,12000);
+        const result=suppliedResult===undefined?await apiWithTimeout("/qr-service-requests"+query,12000):suppliedResult;
+        if(!result)return;
         if(generation!==posQrServiceRequestGeneration||businessId!==String(currentUser?.business_id||""))return;
         setQrServiceVoiceOperational(result.orderingOpen!==false);
         const latestId=Math.max(0,Number(result.latestId)||0);
         if(posQrServiceRequestCursor===null){
             posQrServiceRequestCursor=latestId;
+            saveNotificationCursor("service",posQrServiceRequestCursor);
             return;
         }
         if(posQrServiceRequestCursor>latestId){
@@ -13020,6 +13179,7 @@ async function pollQrTableServiceAlerts(){
             }
         }
         posQrServiceRequestCursor=Math.max(posQrServiceRequestCursor,Number(result.cursorId||result.latestId||0));
+        saveNotificationCursor("service",posQrServiceRequestCursor);
     }catch(error){if(generation===posQrServiceRequestGeneration)console.warn("QR table service notification check failed:",error.message);}
     finally{if(generation===posQrServiceRequestGeneration)posQrServiceRequestBusy=false;}
 }
@@ -13029,12 +13189,10 @@ function startQrTableServiceAlerts(){
     warmQrTableServiceSpeech();
     // Treat login/reload as a fresh session: establish a baseline and don't replay
     // table-service requests that were already present before the POS reopened.
-    posQrServiceRequestCursor=null;
-    if(!window.__qrServiceRequestVisibilityListener){document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&currentUser)pollQrTableServiceAlerts();});window.__qrServiceRequestVisibilityListener=true;}
+    posQrServiceRequestCursor=loadNotificationCursor("service");
     document.addEventListener("pointerdown",primeKOTAlertAudio,{once:true,capture:true});
     document.addEventListener("keydown",primeKOTAlertAudio,{once:true,capture:true});
-    pollQrTableServiceAlerts();
-    posQrServiceRequestTimer=setInterval(pollQrTableServiceAlerts,10000);
+    ensureRealtimeNotificationStream();
 }
 function stopQrTableServiceAlerts(){
     posQrServiceRequestGeneration++;
@@ -13100,25 +13258,27 @@ function showQROrderArrivalToast(arrivals,accepted=false,itemsAdded=false){
     clearTimeout(toast._hideTimer);
     toast._hideTimer=setTimeout(()=>toast.classList.remove("show"),12000);
 }
-async function pollPOSQrOrderAlerts(){
+async function pollPOSQrOrderAlerts(force=false,suppliedResult=undefined){
     if(!currentUser){stopPOSQrOrderAlerts();return;}
     if(document.visibilityState!=="visible"&&!window.cafePOSDesktop)return;
-    if((!hasPermission("orders","view")&&!hasPermission("kitchen","view"))||posQrOrderAlertBusy)return;
+    if((!hasPermission("orders","view")&&!hasPermission("kitchen","view"))||posQrOrderAlertBusy||(notificationSocketConnected&&!force))return;
     posQrOrderAlertBusy=true;
     try{
         const cursors=new URLSearchParams();
         if(posQrOrderAlertCursor!==null)cursors.set("afterId",String(posQrOrderAlertCursor));
         if(posQrOrderActivityCursor!==null)cursors.set("afterActivityId",String(posQrOrderActivityCursor));
         const query=cursors.toString(),url="/orders/qr-notifications"+(query?"?"+query:"");
-        const result=await apiWithTimeout(url,12000,{cache:"no-store"});
+        const result=suppliedResult===undefined?await apiWithTimeout(url,12000,{cache:"no-store"}):suppliedResult;
+        if(!result)return;
         const latest=Number(result.latestOrderId||0);
         const latestActivity=Number(result.latestActivityId||0);
         const arrivals=Array.isArray(result.orders)?result.orders:[];
         const updates=Array.isArray(result.updates)?result.updates:[];
         const acceptedOrders=Array.isArray(result.acceptedOrders)?result.acceptedOrders:[];
         const statusChanges=Array.isArray(result.statusChanges)?result.statusChanges:[];
-        posQrOrderAlertCursor=Math.max(posQrOrderAlertCursor,latest);
-        posQrOrderActivityCursor=Math.max(posQrOrderActivityCursor,latestActivity);
+        posQrOrderAlertCursor=Math.max(posQrOrderAlertCursor,Number(result.cursorOrderId??latest));
+        posQrOrderActivityCursor=Math.max(posQrOrderActivityCursor,Number(result.cursorActivityId??latestActivity));
+        saveNotificationCursor("qr-orders",posQrOrderAlertCursor);saveNotificationCursor("qr-orders-activity",posQrOrderActivityCursor);
         const acceptedIds=new Set(acceptedOrders.map(order=>Number(order.id)));
         const unacceptedArrivals=arrivals.filter(order=>!acceptedIds.has(Number(order.id)));
         if(unacceptedArrivals.length){
@@ -13155,15 +13315,9 @@ async function pollPOSQrOrderAlerts(){
 }
 function startPOSQrOrderAlerts(){
     if(posQrOrderAlertTimer){clearInterval(posQrOrderAlertTimer);posQrOrderAlertTimer=null;}
-    posQrOrderAlertCursor=null;
-    posQrOrderActivityCursor=null;
+    posQrOrderAlertCursor=loadNotificationCursor("qr-orders");
+    posQrOrderActivityCursor=loadNotificationCursor("qr-orders-activity");
     if(!currentUser||(!hasPermission("orders","view")&&!hasPermission("kitchen","view")))return;
-    if(!window.__qrKitchenAlertVisibilityListener){
-        document.addEventListener("visibilitychange",()=>{
-            if(document.visibilityState==="visible"&&currentUser){pollPOSQrOrderAlerts();pollKOTAlerts();}
-        });
-        window.__qrKitchenAlertVisibilityListener=true;
-    }
     if(!window.__qrKitchenAlertAudioUnlockListener){
         // Chromium can suspend an audio context after a tab sleeps. Keep this
         // gesture hook active so the next staff interaction resumes the buzzer.
@@ -13171,8 +13325,7 @@ function startPOSQrOrderAlerts(){
         document.addEventListener("keydown",primeKOTAlertAudio,{capture:true});
         window.__qrKitchenAlertAudioUnlockListener=true;
     }
-    pollPOSQrOrderAlerts();
-    posQrOrderAlertTimer=setInterval(pollPOSQrOrderAlerts,10000);
+    ensureRealtimeNotificationStream();
 }
 function stopPOSQrOrderAlerts(){
     if(posQrOrderAlertTimer){clearInterval(posQrOrderAlertTimer);posQrOrderAlertTimer=null;}
@@ -13183,5 +13336,5 @@ if(!window.__qrOrderRefreshTimer){
         if(document.visibilityState!=="visible"||!currentUser)return;
         if(hasPermission("orders","view")&&document.getElementById("orders")?.classList.contains("active-page"))updateOrdersTable(true,Date.now()-lastOrderDetailsRefreshAt>=60000);
         else if(hasPermission("tables","view")&&document.getElementById("table-view")?.classList.contains("active-page"))loadTables();
-    },30000);
+    },60000);
 }

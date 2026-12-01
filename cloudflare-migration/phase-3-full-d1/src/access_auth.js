@@ -941,7 +941,9 @@ async function handlePublicD1Auth(request, env, claims, path, url, configuredBus
   if (path === "/v1/auth/public/device" && method === "GET") {
     const deviceId = String(url.searchParams.get("device_id") || "").trim().slice(0, 128);
     if (!deviceId) return json({ error: "Device ID is required" }, 400);
-    const row = await env.DB.prepare("SELECT business_id FROM registered_devices WHERE device_id = ? AND status = 'active' LIMIT 1").bind(deviceId).first();
+    // Resolve the tenant from the registered device itself. Include revoked rows
+    // so the Vercel login flow can return the specific DEVICE_REVOKED response.
+    const row = await env.DB.prepare("SELECT business_id FROM registered_devices WHERE device_id = ? LIMIT 1").bind(deviceId).first();
     const businessId = Number(row?.business_id || 0);
     if (!businessId || !(await isBusinessEnabled(env, businessId, configuredBusinessIds))) return json({ error: "Device not found" }, 404);
     const context = await loadDeviceContext(env, businessId, deviceId);
@@ -973,7 +975,12 @@ async function handlePublicD1Auth(request, env, claims, path, url, configuredBus
     if (!/^[a-f0-9]{64}$/i.test(tokenHash)) return json({ error: "Invalid session" }, 400);
     const row = await env.DB.prepare("SELECT business_id FROM app_sessions WHERE token_hash = ? LIMIT 1").bind(tokenHash).first();
     const businessId = Number(row?.business_id || 0);
-    if (!businessId || !(await isBusinessEnabled(env, businessId, configuredBusinessIds))) return json({ error: "Authentication required" }, 404);
+    if (!businessId) return method === "DELETE" ? json({ success: true }) : json({ error: "Authentication required" }, 404);
+    if (!(await isBusinessEnabled(env, businessId, configuredBusinessIds))) {
+      if (method !== "DELETE") return json({ error: "Authentication required" }, 404);
+      await env.DB.prepare("DELETE FROM app_sessions WHERE business_id = ? AND token_hash = ?").bind(businessId, tokenHash).run();
+      return json({ success: true });
+    }
     const scopedClaims = { ...claims, business_id: businessId, scope: method === "GET" ? "auth.session.read" : "auth.session.write" };
     const scopedUrl = new URL(request.url);
     scopedUrl.pathname = "/v1/auth/session";

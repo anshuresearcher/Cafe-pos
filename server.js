@@ -387,6 +387,10 @@ function createD1StagingBridgeToken(userId, businessId, scope, deviceId = null, 
         can_override_discount: capabilities?.overrideDiscount === true,
         can_override_charge: capabilities?.overrideCharge === true,
         device_id: String(deviceId || "").trim().slice(0, 128) || null,
+        notification_types: ["notifications.connect", "notifications.catchup"].includes(scope) && Array.isArray(capabilities?.notificationTypes)
+            ? [...new Set(capabilities.notificationTypes.map(value => String(value)))].filter(value => ["orders", "kitchen", "service", "print", "reservations"].includes(value))
+            : undefined,
+        notification_origin: scope === "notifications.connect" ? String(capabilities?.notificationOrigin || "").slice(0, 512) : undefined,
         iat: issuedAt,
         exp: issuedAt + 90
     });
@@ -793,6 +797,7 @@ function clearCookie(res, name) {
 }
 
 async function getSessionUser(req) {
+    if (req._verifiedSessionContext) return req._verifiedSessionContext;
     const auth = String(req.headers.authorization || "");
     let token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
     if (!token) token = getCookie(req, "cafe_session") || "";
@@ -1056,6 +1061,7 @@ function permissionForRequest(req) {
         if (method === 'DELETE') return 'printer.delete';
     }
     if (path === '/orders/qr-notifications') return req.user?.permissions?.['orders.view'] === true ? 'orders.view' : 'kitchen.view';
+    if (path === '/notifications/catchup' && method === 'GET') return 'notifications.catchup';
     if (path === '/access' || path.startsWith('/access/')) {
         if (method === 'GET') return 'access.view';
         if (method === 'POST') return 'access.create';
@@ -1300,9 +1306,15 @@ async function requireAuth(req, res, next) {
         }
         req.user = user;
         req.sessionToken = row.token;
+        req.sessionRawToken = token;
+        req.sessionExpiresAt = new Date(row.expires_at).getTime();
         req.device = device;
         networkMonitoring?.attachIdentity(req, { businessId: user.business_id, userId: user.id, deviceId: row.device_id });
         req.license = license;
+        req._verifiedSessionContext = {
+            token, userId: Number(row.user_id), businessId: Number(user.business_id), deviceId: row.device_id,
+            expiresAt: req.sessionExpiresAt, d1Staging: token.startsWith("d1stg_"), user, device, license
+        };
         const restrictedAddon = req.path.startsWith("/marketing") || req.path.startsWith("/loyalty")
             ? "Marketing"
             : (req.path === "/menu/public-settings" || req.path.startsWith("/menu/public-settings/") || /^\/menu\/\d+\/qr-stock$/.test(req.path)
@@ -1314,7 +1326,9 @@ async function requireAuth(req, res, next) {
             const required = permissionForRequest(req);
             if (!required) return res.status(403).json({ error: 'Permission denied: no permission mapping exists for this endpoint' });
             const permissions = user.permissions && typeof user.permissions === "object" ? user.permissions : {};
-            const hasRequestedPermission = required === "orders.cancel"
+            const hasRequestedPermission = required === "notifications.catchup"
+                ? ["orders.view", "kitchen.view", "qr_service_requests.view", "reservations.view"].some(key => permissions[key] === true)
+                : required === "orders.cancel"
                 ? ["orders.edit_open", "orders.edit", "orders.cancel_closed"].some(key => permissions[key] === true)
                 : required === "qr_service_requests.view"
                     ? ["orders.view", "tables.view", "kitchen.view", "new_order.view", "dashboard.view"].some(key => permissions[key] === true)
@@ -2109,39 +2123,26 @@ app.post("/api/auth/login", async (req,res)=>{
 
 app.get("/api/auth/heartbeat", async (req, res) => {
     res.set("Cache-Control","private, no-store");
-    try {
-        const session = await getSessionUser(req);
-        if (!session) return res.status(401).json({ error: "Session is no longer active" });
-        return res.json({ active: true, expiresAt: session.expiresAt });
-    } catch (error) {
-        console.error("Session heartbeat error:", error);
-        return res.status(error.status >= 500 ? 503 : 500).json({ error: "Could not verify session" });
-    }
+    if (!req._verifiedSessionContext) return res.status(401).json({ error: "Session is no longer active" });
+    return res.json({ active: true, expiresAt: req._verifiedSessionContext.expiresAt });
 });
 app.get("/api/auth/me",async(req,res)=>{
     res.set("Cache-Control","private, no-store");
-    try{
-        const session = await getSessionUser(req);
-        if(!session)return res.status(401).json({error:"Not logged in"});
-        if (session.d1Staging) return res.json({ user: session.user, device: session.device, license: session.license, expiresAt: session.expiresAt });
-        const user=await loadSessionUser(session);
-        if(!user)return res.status(401).json({error:"Session is invalid"});
-        const {device,license} = await assertActiveDeviceAndLicense(session.deviceId, user.business_id);
-        res.json({user,device,license,expiresAt: session.expiresAt});
-    } catch(e){res.status(e.status >= 500 ? 503 : 403).json({error:e.message || "Could not read session", code:e.code || "AUTH_VALIDATION_FAILED"});}
+    const context=req._verifiedSessionContext;
+    if(!context)return res.status(401).json({error:"Not logged in"});
+    return res.json({user:req.user||context.user,device:req.device||context.device,license:req.license||context.license,expiresAt:context.expiresAt});
 });
 
 app.post("/api/auth/logout", async (req, res) => {
     try {
-        const token = getCookie(req, "cafe_session") || "";
+        const token = req.sessionRawToken || getCookie(req, "cafe_session") || "";
         if (token.startsWith("d1stg_")) {
             const deleted = await deleteD1StagingSession(token);
             clearCookie(res, "cafe_session");
             if (deleted.status < 200 || deleted.status >= 300) return res.status(502).json({ error: "Signed out locally, but D1 could not revoke the session." });
             return res.json({ success: true });
         }
-        const session = await getSessionUser(req);
-        if (session) await pool.query(`DELETE FROM app_sessions WHERE token_hash = $1`, [hashSessionToken(session.token)]);
+        if (req._verifiedSessionContext) await pool.query(`DELETE FROM app_sessions WHERE token_hash = $1`, [hashSessionToken(token)]);
         clearCookie(res, "cafe_session");
         res.json({ success: true });
     } catch (e) {
@@ -3249,6 +3250,48 @@ app.get("/public-menu/:token/orders/:orderId", async (req, res) => {
 app.use("/api",(req,res,next)=>{res.set("Cache-Control","private, no-store");next();});
 app.use("/api", requireAuth);
 
+app.post("/api/notifications/stream-ticket", async (req, res) => {
+    res.set("Cache-Control", "private, no-store");
+    const businessId = Number(req.user?.business_id);
+    const userId = Number(req.user?.id);
+    const permissions = req.user?.permissions && typeof req.user.permissions === "object" ? req.user.permissions : {};
+    const notificationTypes = [];
+    if (permissions["orders.view"] === true || permissions["kitchen.view"] === true) notificationTypes.push("orders");
+    if (permissions["kitchen.view"] === true) notificationTypes.push("kitchen");
+    if (["qr_service_requests.view", "orders.view", "tables.view", "kitchen.view", "new_order.view", "dashboard.view"].some(key => permissions[key] === true)) notificationTypes.push("service");
+    if (permissions["kitchen.print"] === true) notificationTypes.push("print");
+    if (permissions["reservations.view"] === true) notificationTypes.push("reservations");
+    if (!notificationTypes.length) return res.status(403).json({ error: "No live notification permissions are enabled for this account." });
+    if (!d1StagingBusinessIdAllowed(businessId)) return res.status(404).json({ error: "Live notifications are not enabled for this business." });
+    if (!getD1StagingWorkerBaseUrl() || String(process.env.D1_STAGING_BRIDGE_SECRET || "").length < 32) {
+        return res.status(503).json({ error: "Live notifications are not configured on this server." });
+    }
+    const host = String(req.get("host") || "").toLowerCase();
+    let origin;
+    try {
+        const parsedOrigin = new URL(String(req.get("origin") || ""));
+        if (!host || parsedOrigin.host.toLowerCase() !== host) return res.status(403).json({ error: "A same-origin notification connection is required." });
+        origin = parsedOrigin.origin;
+    } catch (_) {
+        return res.status(403).json({ error: "A same-origin notification connection is required." });
+    }
+    try {
+        const workerUrl = new URL(getD1StagingWorkerBaseUrl());
+        workerUrl.protocol = "wss:";
+        workerUrl.pathname = "/v1/pos/realtime";
+        workerUrl.search = "";
+        workerUrl.hash = "";
+        const ticket = createD1StagingBridgeToken(userId, businessId, "notifications.connect", req.device?.device_id, {
+            notificationTypes,
+            notificationOrigin: origin,
+        });
+        return res.json({ url: workerUrl.toString(), ticket, expiresIn: 90 });
+    } catch (error) {
+        console.warn("Notification ticket creation failed:", error?.name || "Error");
+        return res.status(503).json({ error: "Could not open live notifications." });
+    }
+});
+
 const D1_STAGING_MAX_PAGE_SIZE = 99;
 function getD1StagingWorkerBaseUrl() {
     try {
@@ -3499,15 +3542,6 @@ async function fetchD1StagingPublicAuth(endpoint, scope, { method = "GET", body 
 async function findD1StagingDevice(deviceId) {
     const normalizedDeviceId = String(deviceId || "").trim().slice(0, 128);
     if (!normalizedDeviceId) return { status: 404, body: null };
-    for (const businessId of d1StagingAuthBusinessIds()) {
-        const result = await fetchD1StagingAuth(businessId, "device", "auth.device.read", { query: { device_id: normalizedDeviceId } });
-        if (result.status === 404) continue;
-        if (result.status < 200 || result.status >= 300) return result;
-        if (result.body?.device?.device_id !== normalizedDeviceId || Number(result.body?.device?.business_id) !== businessId) {
-            return { status: 502, body: { error: "D1 returned mismatched device details." } };
-        }
-        return { ...result, businessId };
-    }
     const result = await fetchD1StagingPublicAuth("device", "auth.public.device.read", { query: { device_id: normalizedDeviceId } });
     if (result.status >= 200 && result.status < 300) {
         const businessId = Number(result.body?.businessId || result.body?.device?.business_id || 0);
@@ -3517,21 +3551,11 @@ async function findD1StagingDevice(deviceId) {
         d1OnboardedBusinessIds.add(businessId);
         return { ...result, businessId };
     }
-    if (result.status !== 404) return result;
-    return { status: 404, body: null };
+    return result.status === 404 ? { status: 404, body: null } : result;
 }
 
 async function findD1StagingSession(token) {
     const tokenHash = hashSessionToken(token);
-    for (const businessId of d1StagingAuthBusinessIds()) {
-        const result = await fetchD1StagingAuth(businessId, "session", "auth.session.read", { query: { token_hash: tokenHash } });
-        if (result.status === 404) continue;
-        if (result.status < 200 || result.status >= 300) return result;
-        if (result.body?.token_hash !== tokenHash || Number(result.body?.business_id) !== businessId) {
-            return { status: 502, body: { error: "D1 returned mismatched session details." } };
-        }
-        return { ...result, businessId };
-    }
     const result = await fetchD1StagingPublicAuth("session", "auth.public.session.read", { query: { token_hash: tokenHash } });
     if (result.status >= 200 && result.status < 300) {
         const businessId = Number(result.body?.business_id || 0);
@@ -3539,18 +3563,14 @@ async function findD1StagingSession(token) {
         d1OnboardedBusinessIds.add(businessId);
         return { ...result, businessId };
     }
-    if (result.status !== 404) return result;
-    return { status: 404, body: null };
+    return result.status === 404 ? { status: 404, body: null } : result;
 }
 
 async function deleteD1StagingSession(token) {
     const tokenHash = hashSessionToken(token);
-    let firstError = null;
-    for (const businessId of d1StagingAuthBusinessIds()) {
-        const result = await fetchD1StagingAuth(businessId, "session", "auth.session.write", { method: "DELETE", query: { token_hash: tokenHash } });
-        if (result.status < 200 || result.status >= 300) firstError ||= result;
-    }
-    return firstError || { status: 200, body: { success: true } };
+    const result = await fetchD1StagingPublicAuth("session", "auth.public.session.write", { method: "DELETE", query: { token_hash: tokenHash } });
+    if (result.status < 200 || result.status >= 300) return result;
+    return result.body?.success === true ? result : { status: 502, body: { error: "D1 returned an invalid session revocation response." } };
 }
 
 async function d1StagingPublicBusinessId(token) {
@@ -3615,6 +3635,17 @@ function d1StagingPosRoute(req) {
     const method = String(req.method || "GET").toUpperCase();
     const path = String(req.path || "/").replace(/\/+$/, "") || "/";
     if (path === "/dashboard/stats" && method === "GET") return { endpoint: "pos/dashboard/stats", scope: "reports.view" };
+    if (path === "/notifications/catchup" && method === "GET") {
+        const permissions = req.user?.permissions && typeof req.user.permissions === "object" ? req.user.permissions : {};
+        const notificationTypes = [];
+        if (permissions["orders.view"] === true || permissions["kitchen.view"] === true) notificationTypes.push("orders");
+        if (permissions["kitchen.view"] === true) notificationTypes.push("kitchen");
+        if (["qr_service_requests.view", "orders.view", "tables.view", "kitchen.view", "new_order.view", "dashboard.view"].some(key => permissions[key] === true)) notificationTypes.push("service");
+        if (permissions["reservations.view"] === true) notificationTypes.push("reservations");
+        return notificationTypes.length
+            ? { endpoint: "pos/notifications/catchup", scope: "notifications.catchup", capabilities: { notificationTypes } }
+            : { error: "No live notification permissions are enabled for this account.", status: 403 };
+    }
     if (path === "/devices" && method === "GET") return { endpoint: "pos/devices", scope: "devices.view" };
     if (path === "/license/status" && method === "GET") return { endpoint: "pos/license/status", scope: "settings.view" };
     if (path === "/devices/registration-keys" && method === "POST") return { kind: "device-key-create", scope: "devices.edit" };
@@ -3862,7 +3893,7 @@ app.use("/api", async (req, res, next) => {
         "/billing-adjustments", "/invoices", "/payments", "/marketing", "/loyalty", "/dashboard",
         "/reports", "/expenses", "/access", "/kot", "/kot-groups", "/printers",
         "/kot-device-print-settings", "/kot-printing-mode", "/kot-print-jobs",
-        "/menu-option-sets", "/qr-service-requests"
+        "/menu-option-sets", "/qr-service-requests", "/notifications"
     ].some(prefix => path === prefix || path.startsWith(prefix + "/"));
     const route = d1StagingPosRoute(req);
     if (route?.error) return res.status(route.status || 400).json({ error: route.error });
@@ -4077,7 +4108,7 @@ app.use("/api", async (req, res, next) => {
 
         const result = route.allPages
             ? await fetchAllD1StagingPosPages(req, route)
-            : await fetchD1StagingPos(req, route.endpoint, route.scope, { method: req.method, body: req.body });
+            : await fetchD1StagingPos(req, route.endpoint, route.scope, { method: req.method, body: req.body, capabilities: route.capabilities || null });
         if (path === "/menu/public-settings" && result.status >= 200 && result.status < 300 && result.body && typeof result.body === "object") {
             const host = String(req.hostname || "").toLowerCase();
             result.body.localNetworkUrl = ["localhost", "127.0.0.1", "::1"].includes(host) ? getLocalNetworkMenuUrl() : null;
@@ -6456,6 +6487,7 @@ app.post("/api/orders/:id/printed", async (req,res)=>{
 app.post("/api/orders/:id/kot", async (req,res)=>{
     const businessId=Number(req.user?.business_id),orderId=Number(req.params.id);
     if(!Number.isInteger(orderId)||orderId<=0)return res.status(400).json({error:"Invalid order"});
+    const forcePrint=req.body?.forcePrint===true;
     const client=await rawPoolConnect();
     try{
         await client.query("BEGIN");
@@ -6470,10 +6502,30 @@ app.post("/api/orders/:id/kot", async (req,res)=>{
         }
         const settings=await client.query("SELECT settings FROM app_settings WHERE business_id=$1 LIMIT 1",[businessId]);
         if(settings.rows[0]?.settings?.kotEnabled===false){await client.query("ROLLBACK");return res.status(409).json({error:"Kitchen ticket generation is disabled in Settings."});}
-        const created=createKOTForOrder(client,businessId,orderId);
-        await created;
+        const created=await createKOTForOrder(client,businessId,orderId,{queueDevicePrint:!forcePrint});
+        let queued=false;
+        if(forcePrint){
+            const host=await client.query("SELECT enabled FROM kot_device_print_hosts WHERE business_id=$1 LIMIT 1",[businessId]);
+            if(host.rows[0]?.enabled===true){
+                const ticketRows=await client.query("SELECT DISTINCT ticket_number FROM kot WHERE business_id=$1 AND order_id=$2 ORDER BY ticket_number",[businessId,orderId]);
+                for(const row of ticketRows.rows){
+                    await client.query(`
+                        INSERT INTO kot_device_print_jobs(business_id,order_id,ticket_number)
+                        VALUES($1,$2,$3)
+                        ON CONFLICT(business_id,order_id,ticket_number) DO UPDATE
+                        SET status='pending',attempts=0,claimed_by_device_id=NULL,lease_until=NULL,
+                            next_attempt_at=CURRENT_TIMESTAMP,last_error=NULL,printed_at=NULL
+                        WHERE kot_device_print_jobs.status<>'claimed'
+                    `,[businessId,orderId,Number(row.ticket_number)]);
+                }
+                if(ticketRows.rows.length){
+                    const status=await client.query("SELECT COUNT(*) AS ready FROM kot_device_print_jobs WHERE business_id=$1 AND order_id=$2 AND status IN ('pending','claimed')",[businessId,orderId]);
+                    queued=Number(status.rows[0]?.ready||0)>=ticketRows.rows.length;
+                }
+            }
+        }
         await client.query("COMMIT");
-        res.json({success:true});
+        res.json({success:true,created:created?.count||0,queued});
     }catch(error){
         await client.query("ROLLBACK").catch(()=>{});
         console.error("Ensure order KOT error:",error);

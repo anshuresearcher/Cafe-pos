@@ -33,11 +33,19 @@
       {
         "name": "ORDER_COORDINATOR",
         "class_name": "OrderCoordinator"
+      },
+      {
+        "name": "NOTIFICATION_ROOM",
+        "class_name": "NotificationRoom"
       }
     ]
   },
   "exports": {
     "OrderCoordinator": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    },
+    "NotificationRoom": {
       "type": "durable-object",
       "storage": "sqlite"
     }

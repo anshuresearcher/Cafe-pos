@@ -136,14 +136,14 @@ function decodeBase64UrlJson(value) {
   return JSON.parse(new TextDecoder().decode(decodeBase64Url(value)));
 }
 
-async function verifyBridgeToken(request, env) {
+async function verifyBridgeToken(request, env, tokenOverride = null) {
   const isSystemSupportAuth = new URL(request.url).pathname.startsWith("/v1/auth/system-support/");
   const reject = (reason) => {
     if (isSystemSupportAuth) console.warn("D1 system-support bridge token rejected", { reason });
     return null;
   };
   const secret = String(env.D1_STAGING_BRIDGE_SECRET || "");
-  const token = String(request.headers.get("X-D1-Bridge-Token") || "");
+  const token = String(tokenOverride || request.headers.get("X-D1-Bridge-Token") || "");
   if (secret.length < 32) return reject("worker_secret_missing_or_too_short");
   if (!token) return reject("bridge_token_missing");
   if (token.length > 4096) return reject("bridge_token_too_large");
@@ -1129,7 +1129,7 @@ async function handleTables(request, env, businessId, path) {
     const dueTables = [...new Set((dueReservations.results || []).map((row) => String(row.table_number || "")).filter(Boolean))];
     for (let offset = 0; offset < dueTables.length; offset += 99) {
       const chunk = dueTables.slice(offset, offset + 99);
-      await env.DB.prepare("UPDATE restaurant_tables SET status = 'Occupied' WHERE business_id = ? AND table_number IN (" + chunk.map(() => "?").join(",") + ")")
+      await env.DB.prepare("UPDATE restaurant_tables SET status = 'Occupied' WHERE business_id = ? AND lower(coalesce(status, '')) <> 'occupied' AND table_number IN (" + chunk.map(() => "?").join(",") + ")")
         .bind(businessId, ...chunk).run();
     }
     await env.DB.prepare(
@@ -1243,7 +1243,8 @@ async function handleReservations(request, env, businessId, path) {
     await env.DB.prepare(
       "UPDATE restaurant_tables SET status = 'Occupied' WHERE business_id = ? AND table_number IN " +
       "(SELECT table_number FROM reservations WHERE business_id = ? AND status = 'Arrived' AND table_number IS NOT NULL " +
-      "AND datetime(reservation_date || ' ' || reservation_time, '+05:30') <= datetime('now'))"
+      "AND datetime(reservation_date || ' ' || reservation_time, '+05:30') <= datetime('now')) " +
+      "AND lower(coalesce(status, '')) <> 'occupied'"
     ).bind(businessId, businessId).run();
     const rows = await env.DB.prepare("SELECT * FROM reservations WHERE business_id = ? ORDER BY reservation_date ASC, reservation_time ASC, id ASC").bind(businessId).all();
     return json(rows.results || []);
@@ -1840,25 +1841,27 @@ async function handleQrOrderNotifications(url, env, businessId) {
     "SELECT (SELECT COALESCE(MAX(id), 0) FROM orders WHERE business_id = ?) AS latest_order_id, " +
     "(SELECT COALESCE(MAX(id), 0) FROM order_activity WHERE business_id = ?) AS latest_activity_id"
   ).bind(businessId, businessId).first();
-  const newOrders = afterId === null
+  const orderBatch = afterId === null
     ? (await env.DB.prepare(
       "SELECT id, order_number, table_number, total, created_at FROM orders WHERE business_id = ? " +
       "AND (public_tracking_token IS NOT NULL OR order_number LIKE 'QR-%') " +
-      "AND LOWER(COALESCE(status, '')) IN ('pending', 'preparing') ORDER BY id"
+      "AND LOWER(COALESCE(status, '')) IN ('pending', 'preparing') ORDER BY id LIMIT 101"
     ).bind(businessId).all()).results || []
     : Number(latest?.latest_order_id || 0) > afterId
       ? (await env.DB.prepare(
         "SELECT id, order_number, table_number, total, created_at FROM orders WHERE business_id = ? AND id > ? " +
-        "AND (public_tracking_token IS NOT NULL OR order_number LIKE 'QR-%') ORDER BY id"
+        "AND (public_tracking_token IS NOT NULL OR order_number LIKE 'QR-%') ORDER BY id LIMIT 101"
       ).bind(businessId, afterId).all()).results || []
       : [];
-  const activityRows = afterActivityId === null ? [] : (await env.DB.prepare(
+  const activityBatch = afterActivityId === null ? [] : (await env.DB.prepare(
     "SELECT a.id AS activity_id, a.event_type, o.id, o.order_number, o.table_number, o.total, o.status, o.updated_at, o.public_tracking_token " +
     "FROM order_activity a JOIN orders o ON o.id = a.order_id AND o.business_id = a.business_id " +
     "WHERE a.business_id = ? AND a.id > ? AND a.event_type IN " +
     "('QR items added', 'QR order accepted', 'QR order marked ready', 'Payment recorded', 'Order completed', 'Order cancelled', 'Order updated', 'Item cancelled', 'Closed bill edited', 'Kitchen status changed') " +
-    "AND (o.public_tracking_token IS NOT NULL OR o.order_number LIKE 'QR-%') ORDER BY a.id"
+    "AND (o.public_tracking_token IS NOT NULL OR o.order_number LIKE 'QR-%') ORDER BY a.id LIMIT 101"
   ).bind(businessId, afterActivityId).all()).results || [];
+  const newOrders = orderBatch.slice(0, 100);
+  const activityRows = activityBatch.slice(0, 100);
   const updatesByOrder = new Map();
   const statusByOrder = new Map();
   const acceptedOrders = [];
@@ -1871,7 +1874,11 @@ async function handleQrOrderNotifications(url, env, businessId) {
     else if (statusEvents.has(row.event_type)) statusByOrder.set(Number(row.id), { ...slim(row), event_type: row.event_type });
   }
   const byActivity = (a, b) => a.activity_id - b.activity_id;
-  return json({ latestOrderId: Number(latest?.latest_order_id || 0), latestActivityId: Number(latest?.latest_activity_id || 0),
+  const latestOrderId = Number(latest?.latest_order_id || 0);
+  const latestActivityId = Number(latest?.latest_activity_id || 0);
+  return json({ latestOrderId, latestActivityId,
+    cursorOrderId: orderBatch.length > 100 ? Number(newOrders.at(-1)?.id || afterId || 0) : latestOrderId,
+    cursorActivityId: activityBatch.length > 100 ? Number(activityRows.at(-1)?.activity_id || afterActivityId || 0) : latestActivityId,
     orders: newOrders.map((row) => ({ ...row, id: Number(row.id), total: Number(row.total || 0) })),
     updates: [...updatesByOrder.values()].sort(byActivity), acceptedOrders: acceptedOrders.sort(byActivity),
     statusChanges: [...statusByOrder.values()].sort(byActivity) });
@@ -1916,6 +1923,41 @@ async function handleQrServiceRequests(url, env, businessId) {
   ).bind(businessId).first();
   const ordering = qrOrderingState(publication || {}, publication?.business_name);
   return json({ latestId, cursorId, requests, orderingOpen: ordering.orderingOpen });
+}
+
+async function handleNotificationCatchup(url, env, businessId, bridgeClaims) {
+  const granted = new Set(Array.isArray(bridgeClaims?.notification_types)
+    ? bridgeClaims.notification_types.map(String).filter((value) => ["orders", "kitchen", "service", "reservations"].includes(value))
+    : []);
+  const requestedRaw = String(url.searchParams.get("channels") || "").split(",").map((value) => value.trim()).filter(Boolean);
+  const supported = new Set(["orders", "kitchen", "service"]);
+  if (requestedRaw.some((value) => !supported.has(value))) return json({ error: "Choose supported notification channels." }, 400);
+  if (requestedRaw.some((value) => !granted.has(value))) return json({ error: "Signed notification permissions do not allow one or more requested channels." }, 403);
+  const requested = new Set(requestedRaw.length ? requestedRaw : [...granted].filter((value) => supported.has(value)));
+  const selected = new Set([...requested].filter((value) => granted.has(value)));
+  const result = { service: null, qrOrders: null, kot: null };
+  const tasks = [];
+  const channelUrl = (cursorMap) => {
+    const channel = new URL(url.toString());
+    channel.searchParams.delete("channels");
+    for (const key of ["afterId", "afterActivityId"]) channel.searchParams.delete(key);
+    for (const [target, source] of Object.entries(cursorMap)) {
+      const value = url.searchParams.get(source);
+      if (value !== null) channel.searchParams.set(target, value);
+    }
+    return channel;
+  };
+  const readChannel = async (response, key) => {
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw Object.assign(new Error(body.error || "Could not read notification updates."), { status: response.status });
+    result[key] = body;
+  };
+  if (selected.has("service")) tasks.push(handleQrServiceRequests(channelUrl({ afterId: "serviceAfterId" }), env, businessId).then((response) => readChannel(response, "service")));
+  if (selected.has("orders")) tasks.push(handleQrOrderNotifications(channelUrl({ afterId: "orderAfterId", afterActivityId: "orderAfterActivityId" }), env, businessId).then((response) => readChannel(response, "qrOrders")));
+  if (selected.has("kitchen")) tasks.push(handleKotNotifications(channelUrl({ afterId: "kotAfterId", afterActivityId: "kotAfterActivityId" }), env, businessId).then((response) => readChannel(response, "kot")));
+  try { await Promise.all(tasks); }
+  catch (error) { return json({ error: error.message || "Could not read notification updates." }, error.status || 500); }
+  return json(result);
 }
 
 function newPublicMenuToken() {
@@ -2127,6 +2169,18 @@ function qrPublicPromotions(settings, channelKey) {
 async function handlePublicMenuRequest(request, env, token, suffix = "") {
   const headers = { "X-D1-Staging-Token": "known" };
   if (!/^[a-f0-9]{48}$/i.test(token)) return json({ error: "Menu not found" }, 404);
+  // This endpoint contains only public menu data. A short edge TTL keeps
+  // published items quick while limiting the time stale data can remain visible.
+  const menuCache = suffix === "" && request.method === "GET" ? globalThis.caches?.default : null;
+  const menuCacheKey = menuCache
+    ? new Request(new URL(`/__pos-public-menu/${token}`, new URL(request.url).origin).toString())
+    : null;
+  if (menuCache && menuCacheKey) {
+    try {
+      const cached = await menuCache.match(menuCacheKey);
+      if (cached) return new Response(cached.body, { status: cached.status, headers: { ...Object.fromEntries(cached.headers), ...headers } });
+    } catch { /* Cache outages fall back to D1 reads. */ }
+  }
   const publication = await env.DB.prepare(
     "SELECT s.business_id, s.enabled, s.price_channel, s.category_order, s.outlet_open, s.hours_enabled, s.open_time, s.close_time, " +
     "b.business_name FROM public_menu_settings s JOIN businesses b ON b.id = s.business_id WHERE s.token = ? LIMIT 1"
@@ -2228,6 +2282,9 @@ async function handlePublicMenuRequest(request, env, token, suffix = "") {
       });
       const status = Number(result?.status) || 200;
       const { status: _status, ...payload } = result || {};
+      if (status >= 200 && status < 300 && payload?.success === true) {
+        await publishNotificationEvent(env, businessId, ["orders", "kitchen", "print"], "qr-order-change", payload?.order?.id || payload?.orderId);
+      }
       return json(payload, status, headers);
     } catch {
       return json({ error: "Could not place the QR order." }, 400, headers);
@@ -2279,6 +2336,7 @@ async function handlePublicMenuRequest(request, env, token, suffix = "") {
       const result = await env.DB.prepare(
         "INSERT INTO qr_service_requests (business_id, table_number, request_type) VALUES (?, ?, ?) RETURNING id, table_number, request_type, status, created_at"
       ).bind(businessId, String(table.table_number), requestType).first();
+      if (result?.id) await publishNotificationEvent(env, businessId, ["service"], "qr-service-request", result.id);
       return json({ success: true, request: result }, 201, headers);
     } catch {
       return json({ error: "Could not notify the cafe team" }, 400, headers);
@@ -2326,7 +2384,7 @@ async function handlePublicMenuRequest(request, env, token, suffix = "") {
     let heroImages = Array.isArray(settings.publicMenuHeroImages) ? settings.publicMenuHeroImages.filter((image) => typeof image === "string" && image.startsWith("data:image/")) : [];
     heroImages = heroImages.slice(0, 6);
     const ordering = qrOrderingState(publication, settings.restaurantName || business?.business_name);
-    return json({
+    const menuResponse = json({
       restaurantName: String(settings.restaurantName || business?.business_name || "Cafe & Restaurant"),
       logoUrl: String(business?.logo_url || settings.logoUrl || ""), heroImages,
       currency: String(settings.currency || business?.currency || "₹"), priceChannel,
@@ -2678,6 +2736,7 @@ async function handle(request, env) {
   const publicMenuMatch = path.match(/^\/public-menu\/([a-f0-9]{48})(?:\/(analytics|manifest|service-requests|route-status|push-config|push-subscriptions|orders|orders\/statuses|orders\/\d+))?$/i);
   if (publicMenuMatch) return handlePublicMenuRequest(request, env, publicMenuMatch[1], publicMenuMatch[2] || "");
   if (!path.startsWith("/v1/")) return json({ error: "Not found" }, 404);
+  if (path === "/v1/pos/realtime") return handleNotificationSocket(request, env);
   const directKeyAuthorized = stagingKeyIsValid(request, env);
   const bridgeClaims = directKeyAuthorized ? null : await verifyBridgeToken(request, env);
   if (!directKeyAuthorized && !bridgeClaims) {
@@ -2775,6 +2834,7 @@ async function handle(request, env) {
   const kotPrintJobsPath = path === "/v1/pos/kot-print-jobs/claim" || /^\/v1\/pos\/kot-print-jobs\/\d+\/complete$/.test(path);
   const kotPrintJobsWrite = kotPrintJobsPath && request.method === "POST";
   const kotNotificationsPath = path === "/v1/pos/kot/notifications";
+  const notificationCatchupPath = path === "/v1/pos/notifications/catchup" && request.method === "GET";
   const qrOrderNotificationsPath = path === "/v1/pos/orders/qr-notifications";
   const qrStatusMatch = path.match(/^\/v1\/pos\/orders\/(\d+)\/qr-status$/);
   const qrStatusWrite = Boolean(qrStatusMatch) && request.method === "PUT";
@@ -3003,6 +3063,7 @@ async function handle(request, env) {
     else if (kotGroupPrintersPath) requiredScope = "kot_groups.view";
     else if (kotPrintJobsWrite) requiredScope = "kitchen.print";
     else if (kotNotificationsPath) requiredScope = "kitchen.view";
+    else if (notificationCatchupPath) requiredScope = "notifications.catchup";
     else if (kotTicketsPath) requiredScope = "kitchen.view";
     else if (qrOrderNotificationsPath) requiredScope = ["orders.view", "kitchen.view"].includes(bridgeClaims.scope) ? bridgeClaims.scope : "orders.view";
     else if (qrServiceRequestsPath) requiredScope = "qr_service_requests.view";
@@ -3020,6 +3081,10 @@ async function handle(request, env) {
     else if (path.includes("/customers")) requiredScope = "customers.view";
     else if (path.includes("/tables")) requiredScope = "tables.view";
     if (bridgeClaims.scope !== requiredScope) return json({ error: "Bridge token does not allow this staging data" }, 403);
+  }
+  if (notificationCatchupPath && (!bridgeClaims || bridgeClaims.scope !== "notifications.catchup"
+    || !Array.isArray(bridgeClaims.notification_types) || !bridgeClaims.notification_types.length)) {
+    return json({ error: "Signed notification permissions are required" }, 403);
   }
   if (isOrderCreate) {
     return coordinatedWrite(request, env, business.value, bridgeClaims, "create-order");
@@ -3127,6 +3192,7 @@ async function handle(request, env) {
     return json({ printAllTicketsFromDevice: Boolean(row?.enabled) });
   }
   if (kotPrintJobsPath) return handleKotPrintJob(request, env, business.value, bridgeClaims?.device_id, path);
+  if (notificationCatchupPath) return handleNotificationCatchup(url, env, business.value, bridgeClaims);
   if (kotNotificationsPath && request.method === "GET") return handleKotNotifications(url, env, business.value);
   if (kotTicketsPath) return handleKotTickets(env, business.value, url);
   if (qrOrderNotificationsPath && request.method === "GET") return handleQrOrderNotifications(url, env, business.value);
@@ -3181,7 +3247,7 @@ async function handle(request, env) {
       orderBindings.push(toDate + " 00:00:00");
     }
     if (updatedAfter) {
-      orderFilters.push("COALESCE(o.updated_at, o.created_at) >= datetime(?)");
+      orderFilters.push("o.updated_at >= datetime(?)");
       orderBindings.push(updatedAfter);
     }
     const result = await env.DB.prepare(
@@ -3397,6 +3463,72 @@ async function handle(request, env) {
   return json({ error: "Not found" }, 404);
 }
 
+async function handleNotificationSocket(request, env) {
+  if (request.method !== "GET" || request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+    return json({ error: "A WebSocket connection is required" }, 426);
+  }
+  if (!env.NOTIFICATION_ROOM) return json({ error: "Live notifications are not configured" }, 503);
+  const protocols = String(request.headers.get("Sec-WebSocket-Protocol") || "").split(",").map((value) => value.trim()).filter(Boolean);
+  if (!protocols.includes("slash-pos-v1")) return json({ error: "Notification protocol is not supported" }, 400);
+  const ticketProtocol = protocols.find((value) => value.startsWith("ticket."));
+  const ticket = ticketProtocol ? ticketProtocol.slice("ticket.".length) : "";
+  if (!ticket || ticket.length > 4096) return json({ error: "Notification ticket is missing or invalid" }, 401);
+  const claims = await verifyBridgeToken(request, env, ticket);
+  if (!claims || claims.scope !== "notifications.connect" || Number(claims.sub) <= 0) {
+    return json({ error: "Notification ticket is invalid" }, 401);
+  }
+  const businessId = Number(claims.business_id);
+  const userId = Number(claims.sub);
+  const deviceId = String(claims.device_id || "").trim().slice(0, 128);
+  const origin = String(request.headers.get("Origin") || "");
+  if (!Number.isSafeInteger(businessId) || businessId <= 0 || !userId || !deviceId || !origin || origin !== claims.notification_origin) {
+    return json({ error: "Notification ticket is not scoped to this connection" }, 403);
+  }
+  let originUrl;
+  try { originUrl = new URL(origin); } catch { return json({ error: "Invalid notification origin" }, 403); }
+  if (originUrl.protocol !== "https:" && originUrl.hostname !== "localhost" && originUrl.hostname !== "127.0.0.1") {
+    return json({ error: "Notification origin must use HTTPS" }, 403);
+  }
+  if (!(await isBusinessEnabled(env, businessId, allowedBusinesses(env)))) return json({ error: "Business is not enabled for live notifications" }, 403);
+  const allowedTypes = new Set(["orders", "kitchen", "service", "print", "reservations"]);
+  const eventTypes = Array.isArray(claims.notification_types)
+    ? [...new Set(claims.notification_types.map(String).filter((value) => allowedTypes.has(value)))].slice(0, 5)
+    : [];
+  if (!eventTypes.length) return json({ error: "No notification types are authorized" }, 403);
+  const id = env.NOTIFICATION_ROOM.idFromName("business:" + String(businessId));
+  const stub = env.NOTIFICATION_ROOM.get(id);
+  const headers = new Headers({
+    Upgrade: "websocket",
+    "Sec-WebSocket-Protocol": "slash-pos-v1",
+    Origin: origin,
+    "X-Notification-Business-ID": String(businessId),
+    "X-Notification-User-ID": String(userId),
+    "X-Notification-Device-ID": deviceId,
+    "X-Notification-Types": eventTypes.join(","),
+  });
+  return stub.fetch(new Request("https://notification-room.internal/connect", { method: "GET", headers }));
+}
+
+async function publishNotificationEvent(env, businessId, channels, eventType, entityId = null) {
+  if (!env.NOTIFICATION_ROOM) return false;
+  const safeChannels = [...new Set((Array.isArray(channels) ? channels : []).map(String)
+    .filter((value) => ["orders", "kitchen", "service", "print", "reservations"].includes(value)))];
+  if (!safeChannels.length) return false;
+  try {
+    const stub = env.NOTIFICATION_ROOM.get(env.NOTIFICATION_ROOM.idFromName("business:" + String(businessId)));
+    const response = await stub.fetch(new Request("https://notification-room.internal/publish", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ businessId: Number(businessId), channels: safeChannels,
+        eventType: String(eventType || "change").slice(0, 64), entityId: Number(entityId) || null, createdAt: new Date().toISOString() }),
+    }));
+    return response.ok;
+  } catch (error) {
+    console.warn("Notification room publish failed", { businessId: Number(businessId), name: error?.name || "Error" });
+    return false;
+  }
+}
+
 export class OrderCoordinator {
   constructor(state, env) {
     this.state = state;
@@ -3482,8 +3614,79 @@ export class OrderCoordinator {
           : operation === "cancel-order"
             ? await cancelOrder(actionRequest, this.env, businessId, claims, orderId)
             : await markOrderPrinted(this.env, businessId, claims, orderId);
+    const resultStatus = Number(result?.status) || 500;
+    const notificationChannels = operation === "create-order" ? ["orders"]
+      : operation === "create-kot" ? ["kitchen", "print"]
+        : operation === "update-kot-status" ? ["kitchen"]
+          : operation === "create-reservation" || operation === "update-reservation-status" ? ["reservations"]
+            : ["orders", "kitchen"];
+    if (resultStatus >= 200 && resultStatus < 300) {
+      const notificationId = result?.order?.id || result?.id || result?.order_id || orderId;
+      await publishNotificationEvent(this.env, businessId, notificationChannels, operation, notificationId);
+    }
     const { status, ...responseBody } = result;
     return json(responseBody, Number(status) || 500);
+  }
+}
+
+export class NotificationRoom {
+  constructor(state) {
+    this.state = state;
+  }
+
+  async fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === "/connect" && request.method === "GET") {
+      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return json({ error: "WebSocket upgrade required" }, 426);
+      const businessId = Number(request.headers.get("X-Notification-Business-ID"));
+      const userId = Number(request.headers.get("X-Notification-User-ID"));
+      const deviceId = String(request.headers.get("X-Notification-Device-ID") || "").trim().slice(0, 128);
+      const eventTypes = String(request.headers.get("X-Notification-Types") || "").split(",").filter((value) => ["orders", "kitchen", "service", "print", "reservations"].includes(value));
+      if (!Number.isSafeInteger(businessId) || businessId <= 0 || !Number.isSafeInteger(userId) || userId <= 0 || !deviceId || !eventTypes.length) {
+        return json({ error: "Invalid notification room connection" }, 403);
+      }
+      const pair = new WebSocketPair();
+      const client = pair[0];
+      const server = pair[1];
+      this.state.acceptWebSocket(server);
+      server.serializeAttachment({ businessId, userId, deviceId, eventTypes: [...new Set(eventTypes)] });
+      return new Response(null, { status: 101, webSocket: client, headers: { "Sec-WebSocket-Protocol": "slash-pos-v1" } });
+    }
+    if (path === "/publish" && request.method === "POST") {
+      let event;
+      try { event = await request.json(); } catch { return json({ error: "Invalid notification event" }, 400); }
+      const businessId = Number(event?.businessId);
+      const channels = [...new Set((Array.isArray(event?.channels) ? event.channels : []).map(String)
+        .filter((value) => ["orders", "kitchen", "service", "print", "reservations"].includes(value)))];
+      if (!Number.isSafeInteger(businessId) || businessId <= 0 || !channels.length) return json({ error: "Invalid notification event" }, 400);
+      const message = JSON.stringify({ type: "pos_event", businessId, channels,
+        eventType: String(event.eventType || "change").slice(0, 64), entityId: Number(event.entityId) || null, createdAt: event.createdAt || new Date().toISOString() });
+      let delivered = 0;
+      for (const socket of this.state.getWebSockets()) {
+        try {
+          const attachment = socket.deserializeAttachment() || {};
+          if (Number(attachment.businessId) !== businessId || !(attachment.eventTypes || []).some((value) => channels.includes(value))) continue;
+          socket.send(message);
+          delivered++;
+        } catch (_) {}
+      }
+      return json({ delivered });
+    }
+    return json({ error: "Not found" }, 404);
+  }
+
+  webSocketMessage(socket, message) {
+    if (message === "ping") {
+      try { socket.send("pong"); } catch (_) {}
+    }
+  }
+
+  webSocketClose(socket) {
+    try { socket.close(); } catch (_) {}
+  }
+
+  webSocketError(socket) {
+    try { socket.close(1011, "Notification channel error"); } catch (_) {}
   }
 }
 
