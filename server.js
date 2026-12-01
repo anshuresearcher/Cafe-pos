@@ -2121,12 +2121,12 @@ app.post("/api/auth/login", async (req,res)=>{
     }catch(e){console.error("Login error:",e);res.status(500).json({error:"Login failed"});}
 });
 
-app.get("/api/auth/heartbeat", async (req, res) => {
+app.get("/api/auth/heartbeat", requireAuth, async (req, res) => {
     res.set("Cache-Control","private, no-store");
     if (!req._verifiedSessionContext) return res.status(401).json({ error: "Session is no longer active" });
     return res.json({ active: true, expiresAt: req._verifiedSessionContext.expiresAt });
 });
-app.get("/api/auth/me",async(req,res)=>{
+app.get("/api/auth/me", requireAuth, async(req,res)=>{
     res.set("Cache-Control","private, no-store");
     const context=req._verifiedSessionContext;
     if(!context)return res.status(401).json({error:"Not logged in"});
