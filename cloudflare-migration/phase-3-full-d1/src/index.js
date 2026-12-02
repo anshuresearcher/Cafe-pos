@@ -2384,7 +2384,7 @@ async function handlePublicMenuRequest(request, env, token, suffix = "") {
     let heroImages = Array.isArray(settings.publicMenuHeroImages) ? settings.publicMenuHeroImages.filter((image) => typeof image === "string" && image.startsWith("data:image/")) : [];
     heroImages = heroImages.slice(0, 6);
     const ordering = qrOrderingState(publication, settings.restaurantName || business?.business_name);
-    const menuResponse = json({
+    return json({
       restaurantName: String(settings.restaurantName || business?.business_name || "Cafe & Restaurant"),
       logoUrl: String(business?.logo_url || settings.logoUrl || ""), heroImages,
       currency: String(settings.currency || business?.currency || "₹"), priceChannel,
