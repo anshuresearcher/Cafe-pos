@@ -1,4 +1,61 @@
-require("dotenv").config();
+const localPosModeRequested = process.env.CAFE_POS_LOCAL_MODE === "true";
+if (localPosModeRequested) {
+    for (const key of [
+        "DATABASE_URL", "DATABASE_SSL_CA", "DATABASE_SSL_CA_FILE",
+        "SUPABASE_URL", "SUPABASE_SECRET_KEY", "SUPABASE_SERVICE_ROLE_KEY",
+        "VERCEL", "VERCEL_ENV", "VERCEL_URL", "VERCEL_TARGET_ENV",
+        "FAST2SMS_API_KEY", "FAST2SMS_OTP_ID",
+        "VAPID_PRIVATE_KEY", "VAPID_PUBLIC_KEY", "VAPID_SUBJECT"
+    ]) delete process.env[key];
+    const localEnv = require("dotenv").config({ path: require("path").join(__dirname, ".env.localdev"), override: true });
+    if (localEnv.error) throw localEnv.error;
+    if (
+        process.env.NODE_ENV !== "development" ||
+        process.env.DATABASE_URL ||
+        process.env.DB_HOST !== "127.0.0.1" ||
+        process.env.DB_PORT !== "5433" ||
+        process.env.D1_STAGING_WORKER_URL !== "http://127.0.0.1:8787" ||
+        process.env.D1_STAGING_POS_BUSINESS_IDS !== "1" ||
+        process.env.D1_STAGING_POS_ENABLED !== "true"
+    ) {
+        throw new Error("Local POS mode is restricted to local databases, the local Worker, and business ID 1.");
+    }
+} else {
+    require("dotenv").config();
+}
+
+// Dedicated localhost mode for the existing Cloudflare Production D1 Worker.
+// It deliberately disables the PostgreSQL/Supabase connection and only enables
+// active businesses returned by the authenticated Production Worker directory.
+const localProductionD1Mode = process.env.CAFE_POS_LOCAL_D1_MODE === "true";
+if (localProductionD1Mode) {
+    if (localPosModeRequested) {
+        throw new Error("Choose either CAFE_POS_LOCAL_MODE or CAFE_POS_LOCAL_D1_MODE, not both.");
+    }
+    const workerUrl = (() => {
+        try { return new URL(String(process.env.D1_STAGING_WORKER_URL || "").trim()); }
+        catch (_) { return null; }
+    })();
+    const allowAllBusinessIds = String(process.env.D1_STAGING_POS_BUSINESS_IDS || "").trim() === "*";
+    if (process.env.NODE_ENV !== "development" || process.env.VERCEL ||
+        !workerUrl || workerUrl.origin !== "https://slash-pos-full-d1-prod.anshulkashyap6464.workers.dev" ||
+        workerUrl.pathname !== "/" || workerUrl.search || workerUrl.hash ||
+        String(process.env.D1_STAGING_POS_ENABLED || "").trim().toLowerCase() !== "true" ||
+        !allowAllBusinessIds ||
+        String(process.env.D1_STAGING_BRIDGE_SECRET || "").length < 32) {
+        throw new Error("Local Production D1 mode needs NODE_ENV=development, the production Worker URL, D1 enabled, D1_STAGING_POS_BUSINESS_IDS=*, and the existing bridge secret.");
+    }
+    for (const key of [
+        "DATABASE_URL", "DATABASE_SSL_CA", "DATABASE_SSL_CA_FILE",
+        "SUPABASE_URL", "SUPABASE_SECRET_KEY", "SUPABASE_SERVICE_ROLE_KEY",
+        "FAST2SMS_API_KEY", "FAST2SMS_OTP_ID",
+        "VAPID_PRIVATE_KEY", "VAPID_PUBLIC_KEY", "VAPID_SUBJECT"
+    ]) delete process.env[key];
+    // Any accidental PostgreSQL fallback now targets loopback port 1 and fails
+    // closed; production DB credentials are never used by this local process.
+    process.env.DB_HOST = "127.0.0.1";
+    process.env.DB_PORT = "1";
+}
 
 const fs = require("fs");
 const express = require("express");
@@ -139,8 +196,10 @@ const publicRateLimitCleanup = setInterval(() => {
     const now = Date.now();
     for (const [key, bucket] of publicRateLimitBuckets) if (bucket.resetAt <= now) publicRateLimitBuckets.delete(key);
     for (const [key, bucket] of loginLockoutFallback) if (bucket.lockedUntil <= now && bucket.windowStartedAt <= now - 15 * 60 * 1000) loginLockoutFallback.delete(key);
-    rawPoolQuery("DELETE FROM api_rate_limits WHERE window_started_at < CURRENT_TIMESTAMP - INTERVAL '2 days'").catch(() => {});
-    rawPoolQuery("DELETE FROM auth_login_attempts WHERE updated_at < CURRENT_TIMESTAMP - INTERVAL '30 days'").catch(() => {});
+    if (!localProductionD1Mode) {
+        rawPoolQuery("DELETE FROM api_rate_limits WHERE window_started_at < CURRENT_TIMESTAMP - INTERVAL '2 days'").catch(() => {});
+        rawPoolQuery("DELETE FROM auth_login_attempts WHERE updated_at < CURRENT_TIMESTAMP - INTERVAL '30 days'").catch(() => {});
+    }
 }, 5 * 60 * 1000);
 publicRateLimitCleanup.unref?.();
 app.use((req, res, next) => {
@@ -238,7 +297,9 @@ const tenantContext = new AsyncLocalStorage();
 let tenantSystemMode = false;
 let systemBusinessId = null;
 
-const rawPoolConnect = pool.connect.bind(pool);
+const rawPoolConnect = localProductionD1Mode
+    ? async function localProductionD1PostgresDisabled() { throw new Error("PostgreSQL is disabled in local Production D1 mode."); }
+    : pool.connect.bind(pool);
 
 const rawPoolQuery = async function (text, values) {
     const client = await rawPoolConnect();
@@ -409,6 +470,7 @@ const D1_STAGING_AUTH_SCOPES = new Set([
 ]);
 
 const d1OnboardedBusinessIds = new Set();
+let d1ActiveBusinessIdsCache = [];
 
 function createD1StagingAuthServiceToken(businessId, scope) {
     const secret = String(process.env.D1_STAGING_BRIDGE_SECRET || "");
@@ -817,6 +879,8 @@ async function getSessionUser(req) {
         };
     }
 
+    if (localProductionD1Mode) return null;
+
     const result = await pool.query(
         `
         SELECT token, user_id, business_id, device_id, expires_at
@@ -1125,6 +1189,9 @@ async function featurePermissionsForRequest(req) {
         || Number(body.discount || body.discountAmount || body.discount_amount || checkout.discount || 0) > 0
         || [body.items, checkout.items].some(items => Array.isArray(items) && items.some(item => item && (item.itemDiscountRuleId || item.item_discount_rule_id)));
     const orderIdPath = /^\/orders\/\d+(?:\/|$)/.test(path);
+    // QR workflow transitions are authorized by kitchen.edit and handled by D1.
+    // They do not edit bill contents, so do not query PostgreSQL for order state.
+    const isQrWorkflowStatusUpdate = method === "PUT" && /^\/orders\/\d+\/qr-status$/.test(path);
 
     if (body.discountOverride === true || body.discount_override === true || checkout.discountOverride === true) add("override_discount");
     if (body.chargeOverride === true || body.charge_override === true || checkout.chargeOverride === true) add("override_charge");
@@ -1162,7 +1229,7 @@ async function featurePermissionsForRequest(req) {
     }
     if (/^\/orders\/\d+\/cancel$/.test(path) && isWrite) add("cancel_sale");
     if ((path === "/orders" || path.startsWith("/orders/")) && method === "GET" && /^(closed|completed|settled)$/i.test(String(req.query?.status || req.query?.tab || ""))) add("view_closed_orders");
-    if (orderIdPath && ["PUT", "PATCH"].includes(method)) {
+    if (orderIdPath && ["PUT", "PATCH"].includes(method) && !isQrWorkflowStatusUpdate) {
         const restoreRequest = /^\/orders\/\d+$/.test(path) && ["PUT", "PATCH"].includes(String(req.method || "").toUpperCase()) &&
             (req.body?.restoreCancelled === true || req.body?.restore_cancelled === true || req.body?.restoreVoided === true || req.body?.restore_voided === true);
         if (body.checkout && typeof body.checkout === "object") add("record_payment_and_settle_order");
@@ -1228,6 +1295,7 @@ async function requireAuth(req, res, next) {
                 device_data: session.device, license_data: session.license
             };
         } else {
+        if (localProductionD1Mode) return res.status(401).json({ error: "Sign in with a Production D1 session." });
         // Resolve authentication context in one indexed query instead of three serial lookups.
         const result = await runSystemContext(() => pool.query(`
             WITH device_activity AS (
@@ -1826,6 +1894,7 @@ app.get("/register-business", (_, res) => res.redirect("/?view=register-business
 // =====================================================
 app.post('/api/public/register-business', async (req, res) => {
     if (process.env.PUBLIC_BUSINESS_REGISTRATION_ENABLED !== 'true') return res.status(404).json({ error: 'Public business registration is disabled' });
+    if (localProductionD1Mode) return res.status(403).json({ error: 'Business registration is disabled in local Production D1 mode.' });
     if (process.env.D1_STAGING_REGISTRATION_ENABLED === 'true') {
         try {
             if (!d1StagingPublicEnabled()) return res.status(503).json({ error: 'D1 business registration is not enabled on this server.' });
@@ -1952,6 +2021,7 @@ app.get('/api/public/device-business', async (req,res)=>{
             }
             if (stagingDevice.status !== 404) return res.status(502).json({ error: 'D1 staging device lookup is unavailable' });
         }
+        if (localProductionD1Mode) return res.json({ businessName: '' });
         const result=await runSystemContext(()=>pool.query(`
             SELECT b.business_name AS "businessName", b.id AS business_id
             FROM registered_devices d
@@ -1983,6 +2053,7 @@ app.get('/api/public/device-users', async (req,res)=>{
             }
             if (stagingDevice.status !== 404) return res.status(502).json({ error: 'D1 staging device lookup is unavailable' });
         }
+        if (localProductionD1Mode) return res.status(403).json({ error: 'This device is not registered in Production D1' });
         const result=await runSystemContext(()=>pool.query(`
             SELECT u.display_name AS "displayName",u.username,p.name AS "profileName",u.is_blocked AS "isBlocked"
             FROM registered_devices d
@@ -2059,6 +2130,10 @@ app.post("/api/auth/login", async (req,res)=>{
                 return res.json({ success: true, user, device, license, expiresAt: expiresAtDate.getTime() });
             }
             if (stagingDevice.status !== 404) return res.status(502).json({ error: 'D1 staging sign-in is unavailable' });
+        }
+
+        if (localProductionD1Mode) {
+            return res.status(403).json({ error: 'This device is not registered in Production D1.', code: 'DEVICE_NOT_REGISTERED' });
         }
 
         const legacyDevice = await getRegisteredDevice(deviceId);
@@ -2169,6 +2244,7 @@ app.get("/restaurant/:token/manifest.webmanifest", async (req, res) => {
     try {
 const handledByD1 = await sendD1StagingPublicResponse(req, res, `/public-menu/${token}/manifest`, "GET", null, token);
 if (handledByD1) return;
+        if (localProductionD1Mode) return res.status(404).json({ error: "Menu not found in Production D1" });
         const result = await runSystemContext(() => pool.query(
             "SELECT s.business_id, s.enabled, b.business_name FROM public_menu_settings s JOIN businesses b ON b.id=s.business_id WHERE s.token=$1 LIMIT 1",
             [token]
@@ -2209,12 +2285,13 @@ app.use("/public-menu", async (req, res, next) => {
         || (req.method === "POST" && ["", "analytics", "service-requests", "push-subscriptions", "orders", "orders/statuses"].includes(suffix));
     if (!supported) {
         const marker = await fetchD1StagingPublicMenu(`/public-menu/${token}/route-status`, "GET");
-        if (!marker.tokenKnown && !d1StagingBusinessIdAllowed(await d1StagingPublicBusinessId(token))) return next();
+        if (!localProductionD1Mode && !marker.tokenKnown && !d1StagingBusinessIdAllowed(await d1StagingPublicBusinessId(token))) return next();
         res.set("X-Data-Backend", "d1-staging-not-ported");
         return res.status(501).json({ error: "This QR menu feature is not connected to the D1 staging pilot yet." });
     }
     const handled = await sendD1StagingPublicResponse(req, res, requestUrl.pathname + requestUrl.search, req.method, req.body, token);
     if (handled) return;
+    if (localProductionD1Mode) return res.status(404).json({ error: "Menu not found in Production D1" });
     return next();
 });
 
@@ -3000,8 +3077,7 @@ app.post("/public-menu/:token/orders", async (req, res) => {
                 const businessLogoResult = await client.query("SELECT b.logo_url,COALESCE(brand.show_powered_by_cafe_pilot,TRUE) AS show_powered_by_cafe_pilot FROM businesses b LEFT JOIN support_business_branding brand ON brand.business_id=b.id WHERE b.id=$1", [businessId]);
                 const billingSettingsSnapshot = createBillingSettingsSnapshot(businessSettings, qrChannel, businessLogoResult.rows[0]?.logo_url || "", businessLogoResult.rows[0]?.show_powered_by_cafe_pilot);
                 const requestedCurrentOrder = req.body?.currentOrder && typeof req.body.currentOrder === "object" ? req.body.currentOrder : {};
-                const tableOrderAction = ["append", "new"].includes(String(req.body?.tableOrderAction || "").toLowerCase())
-                    ? String(req.body.tableOrderAction).toLowerCase() : "";
+                const tableOrderAction = String(req.body?.tableOrderAction || "").toLowerCase() === "append" ? "append" : "";
                 const selectedTableOrderId = Number(req.body?.targetOrderId);
                 const currentOrderId = Number(requestedCurrentOrder.orderId);
                 const currentTrackingToken = String(requestedCurrentOrder.trackingToken || "");
@@ -3032,7 +3108,7 @@ app.post("/public-menu/:token/orders", async (req, res) => {
                     }
                     existingOrder = selectedOrder;
                 }
-                if (!existingOrder && tableOrderAction !== "new" && Number.isInteger(currentOrderId) && currentOrderId > 0 && /^[a-f0-9]{48}$/i.test(currentTrackingToken)) {
+                if (!existingOrder && Number.isInteger(currentOrderId) && currentOrderId > 0 && /^[a-f0-9]{48}$/i.test(currentTrackingToken)) {
                     const currentResult = await client.query(`
                         SELECT id,order_number,order_type,table_number,total,status,customer_id,public_tracking_token
                         FROM orders
@@ -3051,7 +3127,7 @@ app.post("/public-menu/:token/orders", async (req, res) => {
                         if (Number(paidResult.rows[0]?.amount_collected || 0) < Number(candidate.total || 0) - 0.009) existingOrder = candidate;
                     }
                 }
-                if (!existingOrder && tableOrderAction !== "new") {
+                if (!existingOrder) {
                     const sessionOrderResult = await client.query(`
                         SELECT id,order_number,order_type,table_number,total,status,customer_id,public_tracking_token
                         FROM orders
@@ -3074,25 +3150,30 @@ app.post("/public-menu/:token/orders", async (req, res) => {
                         if (Number(paidResult.rows[0]?.amount_collected || 0) < Number(candidate.total || 0) - 0.009) existingOrder = candidate;
                     }
                 }
-                if (!existingOrder && tableOrderAction !== "new" && orderType === "Dine-in") {
-                    const otherGuestOrders = await client.query(`
-                        SELECT o.id,o.order_number
+                if (!existingOrder && orderType === "Dine-in") {
+                    const activeTableOrder = await client.query(`
+                        SELECT o.id,o.order_number,o.order_type,o.table_number,o.total,o.status,o.customer_id,o.public_tracking_token,
+                               COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.order_id=o.id AND p.business_id=o.business_id AND p.payment_status='Success'),0) AS amount_paid
                         FROM orders o
-                        WHERE o.business_id=$1 AND o.public_tracking_token IS NOT NULL
-                          AND o.customer_id IS DISTINCT FROM $2
-                          AND o.status NOT IN ('Completed','Cancelled')
-                          AND LOWER(o.order_type)=LOWER($3)
-                          AND o.table_number IS NOT DISTINCT FROM $4
-                          AND COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.order_id=o.id AND p.business_id=o.business_id AND p.payment_status='Success'),0) < o.total - 0.009
-                        ORDER BY o.id DESC
-                        LIMIT 10
-                    `, [businessId, guestCustomer.id, orderType, assignedTableNumber]);
-                    if (otherGuestOrders.rows.length) {
-                        throw Object.assign(new Error("This table already has an active QR order. Choose whether to add your items to it or start a separate bill."), {
-                            status: 409, code: "QR_TABLE_ORDER_CHOICE_REQUIRED",
-                            orders: otherGuestOrders.rows.map(row => ({ orderId: Number(row.id), orderNumber: String(row.order_number || "") }))
+                        WHERE o.business_id=$1 AND o.status NOT IN ('Completed','Cancelled')
+                          AND LOWER(o.order_type)=LOWER($2)
+                          AND o.table_number IS NOT DISTINCT FROM $3
+                        ORDER BY (o.public_tracking_token IS NOT NULL) DESC,o.id DESC
+                        LIMIT 1
+                        FOR UPDATE OF o
+                    `, [businessId, orderType, assignedTableNumber]);
+                    const activeTableOrderRow = activeTableOrder.rows[0] || null;
+                    if (activeTableOrderRow && !activeTableOrderRow.public_tracking_token) {
+                        throw Object.assign(new Error("This table already has an open POS order. Please ask the cafe team to add your items to it."), {
+                            status: 409, code: "QR_TABLE_ORDER_ALREADY_OPEN"
                         });
                     }
+                    if (activeTableOrderRow && Number(activeTableOrderRow.amount_paid || 0) >= Number(activeTableOrderRow.total || 0) - 0.009) {
+                        throw Object.assign(new Error("This table's QR order is already paid but still open. Please ask the cafe team to close it before starting another order."), {
+                            status: 409, code: "QR_TABLE_ORDER_ALREADY_OPEN"
+                        });
+                    }
+                    existingOrder = activeTableOrderRow;
                 }
 
                 let order;
@@ -3283,7 +3364,7 @@ app.post("/api/notifications/stream-ticket", async (req, res) => {
     }
     try {
         const workerUrl = new URL(getD1StagingWorkerBaseUrl());
-        workerUrl.protocol = "wss:";
+        workerUrl.protocol = workerUrl.protocol === "http:" ? "ws:" : "wss:";
         workerUrl.pathname = "/v1/pos/realtime";
         workerUrl.search = "";
         workerUrl.hash = "";
@@ -3302,7 +3383,13 @@ const D1_STAGING_MAX_PAGE_SIZE = 99;
 function getD1StagingWorkerBaseUrl() {
     try {
         const workerUrl = new URL(String(process.env.D1_STAGING_WORKER_URL || "").trim());
-        if (workerUrl.protocol !== "https:" || !workerUrl.hostname.endsWith(".workers.dev") || workerUrl.pathname !== "/" || workerUrl.search || workerUrl.hash) return null;
+        const isLocalWorker = process.env.CAFE_POS_LOCAL_MODE === "true"
+            && process.env.NODE_ENV === "development"
+            && workerUrl.protocol === "http:"
+            && ["127.0.0.1", "localhost"].includes(workerUrl.hostname)
+            && workerUrl.port === "8787";
+        const isHostedWorker = workerUrl.protocol === "https:" && workerUrl.hostname.endsWith(".workers.dev");
+        if ((!isLocalWorker && !isHostedWorker) || workerUrl.pathname !== "/" || workerUrl.search || workerUrl.hash) return null;
         return workerUrl.origin;
     } catch (_) {
         return null;
@@ -3422,6 +3509,7 @@ function d1StagingPublicEnabled() {
 function d1StagingBusinessIdAllowed(businessId) {
     const id = Number(businessId);
     if (!d1StagingPublicEnabled() || !Number.isSafeInteger(id) || id <= 0) return false;
+    if (localProductionD1Mode) return true;
     const allowed = new Set(String(process.env.D1_STAGING_POS_BUSINESS_IDS || "")
         .split(",").map(value => Number(String(value).trim())).filter(value => Number.isSafeInteger(value) && value > 0));
     return allowed.has(id) || d1OnboardedBusinessIds.has(id);
@@ -3429,8 +3517,19 @@ function d1StagingBusinessIdAllowed(businessId) {
 
 function d1StagingAuthBusinessIds() {
     if (!d1StagingPublicEnabled()) return [];
-    return [...new Set(String(process.env.D1_STAGING_POS_BUSINESS_IDS || "")
-        .split(",").map(value => Number(String(value).trim())).filter(value => Number.isSafeInteger(value) && value > 0))];
+    const configured = String(process.env.D1_STAGING_POS_BUSINESS_IDS || "")
+        .split(",").map(value => Number(String(value).trim())).filter(value => Number.isSafeInteger(value) && value > 0);
+    return [...new Set([...configured, ...d1ActiveBusinessIdsCache, ...d1OnboardedBusinessIds])];
+}
+
+async function refreshD1StagingAuthBusinessIds() {
+    const result = await fetchD1StagingPublicAuth("businesses", "auth.public.business.read");
+    if (result.status < 200 || result.status >= 300 || !Array.isArray(result.body?.businessIds)) {
+        throw new Error(`Could not load active businesses from Production D1 (HTTP ${result.status}).`);
+    }
+    d1ActiveBusinessIdsCache = [...new Set(result.body.businessIds
+        .map(value => Number(value)).filter(value => Number.isSafeInteger(value) && value > 0))];
+    return d1ActiveBusinessIdsCache.length;
 }
 
 async function fetchD1StagingAuth(businessId, endpoint, scope, { method = "GET", body = null, query = {} } = {}) {
@@ -3510,6 +3609,7 @@ async function fetchD1StagingPublicAuth(endpoint, scope, { method = "GET", body 
         ["register-device", ["POST", "auth.public.device.register", new Set(["keyHash", "deviceId", "deviceName", "deviceType", "ip", "userAgent"]) ]],
         ["session", [method === "GET" ? "GET" : "DELETE", method === "GET" ? "auth.public.session.read" : "auth.public.session.write", new Set()]],
         ["business-enabled", ["GET", "auth.public.business.read", new Set()]],
+        ["businesses", ["GET", "auth.public.business.read", new Set()]],
     ]);
     const route = allowedRoutes.get(endpointName);
     if (!route || method !== route[0] || !D1_STAGING_AUTH_SCOPES.has(String(scope)) || scope !== route[1]) {
@@ -3892,7 +3992,19 @@ function d1OrderOverrideCapabilities(user) {
 }
 
 app.use("/api", async (req, res, next) => {
-    if (!d1StagingPosEnabledForRequest(req)) return next();
+    // Support endpoints authenticate with their own support session, not a POS
+    // req.user. Let those routes reach supportAuth in local Production D1 mode.
+    if (localProductionD1Mode && String(req.path || "").startsWith("/support/")) return next();
+    if (!d1StagingPosEnabledForRequest(req)) {
+        // Device registration is intentionally unauthenticated; let its D1-aware
+        // handler validate the one-time key against the configured Production Worker.
+        if (localProductionD1Mode && req.path === "/public/device/register") return next();
+        if (localProductionD1Mode) {
+            const status = req.user ? 403 : 401;
+            return res.status(status).json({ error: "Local access is limited to the configured Production D1 businesses." });
+        }
+        return next();
+    }
     const path = String(req.path || "/");
     const protectedDomain = [
         "/orders", "/menu", "/tables", "/reservations", "/customers", "/settings", "/business", "/devices", "/license",
@@ -3904,7 +4016,7 @@ app.use("/api", async (req, res, next) => {
     const route = d1StagingPosRoute(req);
     if (route?.error) return res.status(route.status || 400).json({ error: route.error });
     if (!route) {
-        if (protectedDomain) {
+        if (localProductionD1Mode || protectedDomain) {
             res.set("X-Data-Backend", "d1-staging-not-ported");
             return res.status(501).json({ error: "This screen is not connected to the D1 staging pilot yet.", path });
         }
@@ -13161,6 +13273,7 @@ async function registerDeviceFromKey(req, res) {
                 return res.status(201).json(staging.body);
             }
             if (staging.status !== 404) return res.status(staging.status >= 500 ? 502 : staging.status).json(staging.body || { error: 'Could not register this device in D1.' });
+            if (localProductionD1Mode) return res.status(404).json({ error: 'Invalid registration key for an active Production D1 business.' });
         }
         let stagingUnavailable = false;
         for (const businessId of d1StagingAuthBusinessIds()) {
@@ -13190,6 +13303,12 @@ async function registerDeviceFromKey(req, res) {
                 break;
             }
             return res.status(staging.status).json(staging.body || { error: 'Could not register this device in D1 staging.' });
+        }
+
+        if (localProductionD1Mode) {
+            return res.status(stagingUnavailable ? 502 : 404).json({ error: stagingUnavailable
+                ? 'Production D1 device registration is unavailable.'
+                : 'Invalid registration key for the configured Production D1 businesses.' });
         }
 
         return await runSystemContext(async () => {
@@ -13390,7 +13509,7 @@ app.get('/api/support/me', supportAuth, async(req,res)=>res.json({user:{id:req.s
 
 app.get('/api/support/businesses', supportAuth, async(req,res)=>{
     try {
-        const r = await runSystemContext(() => pool.query(`
+        const r = localProductionD1Mode ? { rows: [] } : await runSystemContext(() => pool.query(`
             SELECT b.id,b.id::text AS account_number,b.business_code,b.business_name,b.business_name AS business_brand_name,
                    b.id::text AS branch_id,b.business_code AS branch_code,b.business_name AS branch_name,
                    CONCAT_WS(', ',NULLIF(b.address,''),NULLIF(b.city,''),NULLIF(b.state,'')) AS address_line,
@@ -14007,6 +14126,36 @@ async function startServer() {
         // System context is allowed only while the one-off schema migration runs.
         tenantSystemMode = true;
 
+        if (localProductionD1Mode) {
+            console.log("Local Production D1 mode: skipping PostgreSQL startup and migrations");
+            const activeBusinessCount = await refreshD1StagingAuthBusinessIds();
+            console.log(`Loaded ${activeBusinessCount} active business(es) from Production D1`);
+            systemBusinessId = 1;
+            tenantSystemMode = false;
+            const localHttpServer = app.listen(PORT, "127.0.0.1", () =>
+                console.log("Slash POS local Production D1 server running on http://127.0.0.1:" + PORT)
+            );
+            const stopLocalServer = () => localHttpServer.close(() => { networkMonitoring?.flush().catch(() => {}); });
+            process.once("SIGTERM", stopLocalServer);
+            process.once("SIGINT", stopLocalServer);
+            return;
+        }
+
+        if (process.env.CAFE_POS_LOCAL_MODE === "true") {
+            console.log("Local D1 mode: skipping PostgreSQL production-schema migrations");
+            await assertSafeRlsDatabaseRole();
+            console.log("✅ Local PostgreSQL role is not SUPERUSER/BYPASSRLS");
+            systemBusinessId = 1;
+            tenantSystemMode = false;
+            const localHttpServer = app.listen(PORT, "127.0.0.1", () =>
+                console.log("Slash POS local D1 server running on http://127.0.0.1:" + PORT)
+            );
+            const stopLocalServer = () => localHttpServer.close(() => { networkMonitoring?.flush().catch(() => {}); });
+            process.once("SIGTERM", stopLocalServer);
+            process.once("SIGINT", stopLocalServer);
+            return;
+        }
+
         console.log('🚀 Phase 2A startup: initializing database');
         await assertSafeRlsDatabaseRole();
         console.log('✅ Application database role is not SUPERUSER/BYPASSRLS');
@@ -14064,13 +14213,11 @@ async function startServer() {
         tenantSystemMode = false;
 
        if (!process.env.VERCEL && process.env.MIGRATE_ONLY !== 'true') {
-        const localHttpServer = app.listen(
-            PORT,
-            () =>
-                console.log(
-                    `🚀 Slash POS server running on http://localhost:${PORT}`
-                )
-        );
+        const onLocalServerListening = () =>
+            console.log("Slash POS server running on http://localhost:" + PORT);
+        const localHttpServer = process.env.CAFE_POS_LOCAL_MODE === "true"
+            ? app.listen(PORT, "127.0.0.1", onLocalServerListening)
+            : app.listen(PORT, onLocalServerListening);
         const stopLocalServer = () => localHttpServer.close(() => { networkMonitoring?.flush().catch(() => {}); });
         process.once('SIGTERM', stopLocalServer);
         process.once('SIGINT', stopLocalServer);

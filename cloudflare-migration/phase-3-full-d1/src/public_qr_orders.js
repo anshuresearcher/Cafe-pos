@@ -214,16 +214,34 @@ async function getActiveOrder(env, businessId, body, sessionKey, customerId, ord
     const paid = await env.DB.prepare("SELECT COALESCE(SUM(amount), 0) AS collected FROM payments WHERE order_id = ? AND business_id = ? AND payment_status = 'Success'").bind(Number(candidate.id), businessId).first();
     if (Number(paid?.collected || 0) < Number(candidate.total || 0) - 0.009) return candidate;
   }
-  if (!sessionKey) return null;
+  if (sessionKey) {
+    candidate = await env.DB.prepare(
+      "SELECT id, order_number, order_type, table_number, total, status, customer_id, public_tracking_token FROM orders " +
+      "WHERE business_id = ? AND (public_session_key = ? OR (public_session_key IS NULL AND customer_id = ? AND public_tracking_token IS NOT NULL)) " +
+      "AND LOWER(COALESCE(status, '')) NOT IN ('completed', 'cancelled') AND LOWER(order_type) = LOWER(?) " +
+      "AND IFNULL(CAST(table_number AS TEXT), '') = ? ORDER BY CASE WHEN public_session_key = ? THEN 0 ELSE 1 END, id ASC LIMIT 1"
+    ).bind(businessId, sessionKey, customerId, orderType, String(tableNumber || ""), sessionKey).first();
+    if (candidate && Number(candidate.customer_id || 0) === customerId) {
+      const paid = await env.DB.prepare("SELECT COALESCE(SUM(amount), 0) AS collected FROM payments WHERE order_id = ? AND business_id = ? AND payment_status = 'Success'").bind(Number(candidate.id), businessId).first();
+      if (Number(paid?.collected || 0) < Number(candidate.total || 0) - 0.009) return candidate;
+    }
+  }
+  if (orderType !== "Dine-in" || !String(tableNumber || "").trim()) return null;
   candidate = await env.DB.prepare(
-    "SELECT id, order_number, order_type, table_number, total, status, customer_id, public_tracking_token FROM orders " +
-    "WHERE business_id = ? AND (public_session_key = ? OR (public_session_key IS NULL AND customer_id = ? AND public_tracking_token IS NOT NULL)) " +
-    "AND LOWER(COALESCE(status, '')) NOT IN ('completed', 'cancelled') AND LOWER(order_type) = LOWER(?) " +
-    "AND IFNULL(CAST(table_number AS TEXT), '') = ? ORDER BY CASE WHEN public_session_key = ? THEN 0 ELSE 1 END, id ASC LIMIT 1"
-  ).bind(businessId, sessionKey, customerId, orderType, String(tableNumber || ""), sessionKey).first();
-  if (!candidate || Number(candidate.customer_id || 0) !== customerId) return null;
-  const paid = await env.DB.prepare("SELECT COALESCE(SUM(amount), 0) AS collected FROM payments WHERE order_id = ? AND business_id = ? AND payment_status = 'Success'").bind(Number(candidate.id), businessId).first();
-  return Number(paid?.collected || 0) < Number(candidate.total || 0) - 0.009 ? candidate : null;
+    "SELECT o.id, o.order_number, o.order_type, o.table_number, o.total, o.status, o.customer_id, o.public_tracking_token, " +
+    "COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.order_id = o.id AND p.business_id = o.business_id AND p.payment_status = 'Success'), 0) AS amount_paid " +
+    "FROM orders o WHERE o.business_id = ? " +
+    "AND LOWER(COALESCE(o.status, '')) NOT IN ('completed', 'cancelled') AND LOWER(o.order_type) = LOWER(?) " +
+    "AND IFNULL(CAST(o.table_number AS TEXT), '') = ? " +
+    "ORDER BY CASE WHEN o.public_tracking_token IS NOT NULL THEN 0 ELSE 1 END, o.id DESC LIMIT 1"
+  ).bind(businessId, orderType, String(tableNumber)).first();
+  if (candidate && !candidate.public_tracking_token) {
+    throw fail(409, "This table already has an open POS order. Please ask the cafe team to add your items to it.");
+  }
+  if (candidate && Number(candidate.amount_paid || 0) >= Number(candidate.total || 0) - 0.009) {
+    throw fail(409, "This table's QR order is already paid but still open. Please ask the cafe team to close it before starting another order.");
+  }
+  return candidate || null;
 }
 
 async function chooseOrderNumber(env, businessId, settings) {

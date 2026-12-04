@@ -858,6 +858,8 @@ async function loadLoginBusinessWelcome() {
     }
 }
 let loginUserOptions = null;
+let switchUserOptions = null;
+let selectedSwitchUser = null;
 async function openLoginUserPicker() {
     const button = document.getElementById("loginSelectUserButton");
     const list = document.getElementById("loginUserList");
@@ -977,6 +979,177 @@ async function loginUser(event) {
     }catch(e){if(box) box.textContent=e.message;}
 }
 async function logoutUser(){clearSessionExpiryTimer();stopSessionHeartbeat();stopDashboardAutoRefresh();stopReservationAutoRefresh();closeProfilePanel();stopKOTAlertPolling();stopCounterKOTPrintAgent();stopPOSQrOrderAlerts();stopQrTableServiceAlerts();stopRealtimeNotificationStream();kotAlertInitialized=false;knownPendingKOTIds=new Set();pendingKOTAlertSounds=0;pendingQrAlertSounds=0;try{await api("/auth/logout",{method:"POST"});}catch(_){} authToken="";currentUser=null;currentDevice=null;currentLicense=null;sessionStorage.removeItem("cafeAuthToken");const lp=document.getElementById("loginPassword"); if(lp) lp.value="";document.getElementById("loginScreen")?.style.setProperty("display","flex");loadLoginBusinessWelcome();}
+
+function openSwitchUserDialog(){
+    if(!currentUser)return;
+    closeProfilePanel();
+    const modal=document.getElementById("switchUserModal");
+    const business=document.getElementById("switchUserBusinessName");
+    const list=document.getElementById("switchUserList");
+    const error=document.getElementById("switchUserError");
+    if(!modal||!list)return;
+    if(business)business.textContent=String(currentUser.business_name||"Current business");
+    if(error){error.textContent="";error.hidden=true;}
+    selectedSwitchUser=null;
+    switchUserOptions=null;
+    document.getElementById("switchUserPasswordStep")?.setAttribute("hidden","");
+    document.getElementById("switchUserPickerStep")?.removeAttribute("hidden");
+    const switchPasswordInput=document.getElementById("switchUserPassword");
+    if(switchPasswordInput)switchPasswordInput.value="";
+    list.replaceChildren();
+    const loading=document.createElement("p");
+    loading.className="switch-user-empty";
+    loading.textContent="Loading users…";
+    list.appendChild(loading);
+    modal.style.display="flex";
+    modal.setAttribute("aria-hidden","false");
+    loadSwitchUserOptions();
+}
+
+async function loadSwitchUserOptions(){
+    const list=document.getElementById("switchUserList");
+    const error=document.getElementById("switchUserError");
+    if(!list)return;
+    try{
+        const response=await fetch(API+"/public/device-users",{credentials:"same-origin"});
+        const data=await response.json().catch(()=>({}));
+        if(!response.ok)throw new Error(data.error||"Could not load users for this business.");
+        const businessId=Number(currentUser?.business_id||0);
+        switchUserOptions=(Array.isArray(data.users)?data.users:[]).filter(user=>
+            !user?.business_id||Number(user.business_id)===businessId
+        );
+        list.replaceChildren();
+        if(!switchUserOptions.length){
+            const empty=document.createElement("p");
+            empty.className="switch-user-empty";
+            empty.textContent="No active users were found for this business.";
+            list.appendChild(empty);
+            return;
+        }
+        switchUserOptions.forEach(user=>{
+            const username=String(user?.username||"").trim();
+            if(!username)return;
+            const option=document.createElement("button");
+            option.type="button";
+            option.className="switch-user-option";
+            const copy=document.createElement("span");
+            copy.className="switch-user-option-copy";
+            const name=document.createElement("strong");
+            name.textContent=String(user.displayName||username);
+            const detail=document.createElement("small");
+            detail.textContent=[username,user.profileName].filter(Boolean).join(" · ");
+            copy.append(name,detail);
+            option.appendChild(copy);
+            if(user.isBlocked){
+                const badge=document.createElement("span");
+                badge.className="switch-user-blocked";
+                badge.textContent="Blocked";
+                option.appendChild(badge);
+            }
+            option.addEventListener("click",()=>selectSwitchUser(user));
+            list.appendChild(option);
+        });
+    }catch(err){
+        if(error){error.textContent=err.message||"Could not load business users.";error.hidden=false;}
+        list.replaceChildren();
+    }
+}
+
+function selectSwitchUser(user){
+    const username=String(user?.username||"").trim();
+    if(!username)return;
+    selectedSwitchUser=user;
+    const name=document.getElementById("switchUserSelectedName");
+    if(name)name.textContent=String(user.displayName||username);
+    const password=document.getElementById("switchUserPassword");
+    if(password)password.value="";
+    const error=document.getElementById("switchUserError");
+    if(error){error.textContent="";error.hidden=true;}
+    document.getElementById("switchUserPickerStep")?.setAttribute("hidden","");
+    document.getElementById("switchUserPasswordStep")?.removeAttribute("hidden");
+    password?.focus();
+}
+
+function backToSwitchUserPicker(){
+    selectedSwitchUser=null;
+    const password=document.getElementById("switchUserPassword");
+    if(password)password.value="";
+    document.getElementById("switchUserPasswordStep")?.setAttribute("hidden","");
+    document.getElementById("switchUserPickerStep")?.removeAttribute("hidden");
+    const error=document.getElementById("switchUserError");
+    if(error){error.textContent="";error.hidden=true;}
+}
+
+function closeSwitchUserDialog(){
+    const modal=document.getElementById("switchUserModal");
+    if(modal){modal.style.display="none";modal.setAttribute("aria-hidden","true");}
+    selectedSwitchUser=null;
+    const password=document.getElementById("switchUserPassword");
+    if(password)password.value="";
+}
+
+async function submitSwitchUser(event){
+    event?.preventDefault();
+    const username=String(selectedSwitchUser?.username||"").trim();
+    const password=document.getElementById("switchUserPassword")?.value||"";
+    const button=document.getElementById("switchUserConfirmButton");
+    const error=document.getElementById("switchUserError");
+    if(error){error.textContent="";error.hidden=true;}
+    if(!username){if(error){error.textContent="Choose a user to continue.";error.hidden=false;}return;}
+    if(!password){if(error){error.textContent="Enter this user’s password.";error.hidden=false;}return;}
+    if((cart.length||currentOpenOrderId)&&!confirm("Switching users will clear the unsaved billing screen. Any order already saved will remain in the business. Continue?"))return;
+    if(button){button.disabled=true;button.textContent="Switching…";}
+    try{
+        primeKOTAlertAudio();
+        const response=await fetch(API+"/auth/login",{method:"POST",credentials:"include",headers:{"Content-Type":"application/json"},body:JSON.stringify({username,password})});
+        const data=await response.json().catch(()=>({}));
+        if(!response.ok)throw new Error(data.error||"Could not switch users.");
+        const oldBusinessId=Number(currentUser?.business_id||0);
+        const nextBusinessId=Number(data.user?.business_id||oldBusinessId);
+        if(!data.user||nextBusinessId!==oldBusinessId)throw new Error("Choose an active user from the current business.");
+
+        clearSessionExpiryTimer();
+        stopSessionHeartbeat();
+        stopDashboardAutoRefresh();
+        stopReservationAutoRefresh();
+        stopKOTAlertPolling();
+        stopCounterKOTPrintAgent();
+        stopPOSQrOrderAlerts();
+        stopQrTableServiceAlerts();
+        stopRealtimeNotificationStream();
+        kotAlertInitialized=false;
+        knownPendingKOTIds=new Set();
+        pendingKOTAlertSounds=0;
+        pendingQrAlertSounds=0;
+
+        authToken="";
+        currentUser=data.user;
+        currentDevice=data.device||currentDevice||null;
+        currentLicense=data.license||currentLicense||null;
+        sessionStorage.removeItem("cafeAuthToken");
+        cacheLoginBusinessName(currentUser.business_name);
+        const fallbackSessionHours=Math.max(1,Number(appSettings.sessionTimeout||12));
+        scheduleSessionExpiry(data.expiresAt||(Date.now()+fallbackSessionHours*60*60*1000));
+        cart=[];
+        cartItemCancellationReasons=[];
+        currentOpenOrderId=null;
+        currentOpenOrderData=null;
+        currentOrderForDetails=null;
+        window.selectedOrderId=null;
+        clearNewOrderDraft();
+        resetBillingOverrideFields();
+        updateCart();
+        closeSwitchUserDialog();
+        await startAuthenticatedApp();
+        const landingPage=hasPermission("dashboard","view")?"dashboard":hasPermission("orders","view")?"orders":hasPermission("new_order","view")?"new-order":hasPermission("kitchen","view")?"kitchen":null;
+        if(landingPage)showPage(landingPage);
+        showProfileToast("Switched to "+String(currentUser.display_name||currentUser.username)+".");
+    }catch(err){
+        if(error){error.textContent=err.message||"Could not switch users.";error.hidden=false;}
+    }finally{
+        if(button){button.disabled=false;button.textContent="Switch user";}
+    }
+}
 async function checkSession(){try {
     const r = await api("/auth/me");
 
@@ -3690,18 +3863,19 @@ async function completeOrder(paymentMethod, paymentOptions = {}) {
         Number(currentOpenOrderData?.paymentSummary?.amountDue || 0) > 0
     );
     if (!isCompletedDueCollection && !validateBillingCustomerInfo()) return;
-    completingOrder = true;
-    const b = getCurrentCheckoutBreakdown();
-    const subtotal = b.subtotal;
-    const gst = b.gst;
-    const total = b.total;
     const isQrExistingOrder = Boolean(currentOpenOrderId && isQrTrackedOrder(priorOrder));
     const orderSaleChannelKey = priorOrder.sales_channel_key || currentSaleChannelKey();
     const orderKotPrintMode = getKOTPrintModeForChannel(orderSaleChannelKey);
     const invalidOpenItem = cart.find(item => item.isOpenItem && (!String(item.name || "").trim() || !Number.isFinite(Number(item.price)) || Number(item.price) < 0));
     if (invalidOpenItem) return alert("Enter a valid name and price for each open item.");
+    if(canKitchenReceiveKOTAlerts())primeKOTAlertAudio();
+    const b = getCurrentCheckoutBreakdown();
+    const subtotal = b.subtotal;
+    const gst = b.gst;
+    const total = b.total;
     const paymentsToRecord = Array.isArray(paymentOptions.payments) ? paymentOptions.payments : [{ method: paymentMethod, amount: total }];
 
+    completingOrder = true;
     try {
         const tableNumber = document.getElementById("tableNumber")?.value || null;
         const customerName = document.getElementById("billingCustomerNameQuick")?.value.trim() || "";
@@ -3767,6 +3941,8 @@ async function completeOrder(paymentMethod, paymentOptions = {}) {
         }
 
         const completedOrder = settlement.order || order;
+        const kotWasCreated=(isNewOrder&&!paymentOptions.keepOpen&&kotEnabled)||Boolean(checkoutPayload.createKot);
+        if(kotWasCreated&&canKitchenReceiveKOTAlerts()){playKOTAlertSound();showKOTArrivalToast(1);}
         const invoice = settlement.invoice || null;
         const paymentSummary = settlement.paymentSummary || {};
         const settlementTotal = Number(completedOrder.total ?? total);
@@ -3871,6 +4047,11 @@ async function saveOpenOrder(options = {}) {
     const orderNotes = document.getElementById("billingOrderNotes")?.value.trim() || "";
     const orderSaleChannelKey = openOrderData?.order?.sales_channel_key || currentSaleChannelKey();
     const orderKotPrintMode = getKOTPrintModeForChannel(orderSaleChannelKey);
+    const openOrderStatus=String(openOrderData?.order?.status||"").toLowerCase();
+    const isAcceptedQrOrder=Boolean(openOrderId&&isQrTrackedOrder(openOrderData?.order)&&["preparing","ready"].includes(openOrderStatus));
+    const hasAddedOrderItems=cart.some(item=>Number(item.quantity||0)>Number(item.savedQuantity||0));
+    const createKotForSave=appSettings.kotEnabled!==false&&hasAddedOrderItems&&(orderKotPrintMode==="save"||isAcceptedQrOrder);
+    if(createKotForSave&&canKitchenReceiveKOTAlerts())primeKOTAlertAudio();
 
     const subtotal = calculateSubtotal();
     const b = getBillingBreakdown();
@@ -3926,22 +4107,25 @@ async function saveOpenOrder(options = {}) {
                     marketingDealId: b.marketingDealId,
                     marketingDealName: b.marketingDealName,
                     notes: orderNotes || null,
-                    createKot: appSettings.kotEnabled !== false && orderKotPrintMode === "save",
+                    createKot: createKotForSave,
                     items,
                     itemCancellationReasons: cartItemCancellationReasons.slice()
                 })
             });
+            if(createKotForSave&&canKitchenReceiveKOTAlerts()){playKOTAlertSound();showKOTArrivalToast(1);}
             cart = [];
             cartItemCancellationReasons = [];
             currentOpenOrderId = null;
             currentOpenOrderData = null;
             resetBillingOverrideFields();
             updateCart();
-            await loadTables(); await updateDashboard(); await updateOrdersTable();
             const savedStatus = String(result.order.status || "").toLowerCase();
             showProfileToast(savedStatus === "completed" ? "Bill changes saved successfully." : "Order saved successfully.");
+            const refreshes=[loadTables(),updateOrdersTable()];
+            if(hasPermission("dashboard","view"))refreshes.push(updateDashboard());
+            await Promise.allSettled(refreshes);
             if (manualKotPrint) await printBillingKOTForOrder(result.order.id,options.printWindow||null);
-            else if (appSettings.kotEnabled !== false && orderKotPrintMode === "save") Promise.resolve().then(() => printKOT(result.order.id,undefined,undefined,{auto:true})).catch(error => console.warn("Kitchen ticket print failed:", error));
+            else if (createKotForSave) Promise.resolve().then(() => printKOT(result.order.id,undefined,undefined,{auto:true})).catch(error => console.warn("Kitchen ticket print failed:", error));
             return { success: true, orderId: Number(result.order.id) };
         }
 
@@ -3963,14 +4147,17 @@ async function saveOpenOrder(options = {}) {
                 initialStatus: "Open", createKot: appSettings.kotEnabled !== false && orderKotPrintMode === "save", items
             })
         });
+        if(appSettings.kotEnabled!==false&&orderKotPrintMode==="save"&&canKitchenReceiveKOTAlerts()){playKOTAlertSound();showKOTArrivalToast(1);}
 
         cart = [];
         currentOpenOrderId = null;
         currentOpenOrderData = null;
         resetBillingOverrideFields();
         updateCart();
-        await loadTables(); await updateDashboard(); await updateOrdersTable();
         showProfileToast("Order saved successfully.");
+        const refreshes=[loadTables(),updateOrdersTable()];
+        if(hasPermission("dashboard","view"))refreshes.push(updateDashboard());
+        await Promise.allSettled(refreshes);
         if (manualKotPrint) await printBillingKOTForOrder(result.order.id,options.printWindow||null);
         else if (appSettings.kotEnabled !== false && orderKotPrintMode === "save") Promise.resolve().then(() => printKOT(result.order.id,undefined,undefined,{auto:true})).catch(error => console.warn("Kitchen ticket print failed:", error));
         return { success: true, orderId: Number(result.order.id) };
@@ -4960,13 +5147,24 @@ function renderQrOrderWorkflow(order, panelId = "qrOrderWorkflow", tableView = f
 }
 
 async function updateQrOrderWorkflow(orderId, status, returnToTableView = false) {
+    const accepting=String(status||"").toLowerCase()==="preparing";
+    if(accepting&&canKitchenReceiveKOTAlerts())primeKOTAlertAudio();
     try {
         const result = await api(`/orders/${Number(orderId)}/qr-status`, { method: "PUT", body: JSON.stringify({ status }) });
-        if (status === "Preparing" && result.kotPrintMode === "accepted" && appSettings.kotEnabled !== false && hasPermission("kitchen", "print")) await printKOT(orderId,undefined,undefined,{auto:true});
-        await updateOrdersTable(true, false);
-        if (returnToTableView) await loadTables();
-        else await viewOrder(orderId);
-        if (appSettings.kotEnabled !== false && hasPermission("kitchen", "view")) await loadKOT(false);
+        if(accepting&&canKitchenReceiveKOTAlerts()){
+            recentQrKitchenAlertAt.set(Number(orderId),Date.now());
+            playKOTAlertSound();
+            showKOTArrivalToast(1);
+        }
+        if (accepting && result.kotPrintMode === "accepted" && appSettings.kotEnabled !== false && hasPermission("kitchen", "print")) {
+            Promise.resolve().then(()=>printKOT(orderId,undefined,undefined,{auto:true})).catch(error=>console.warn("Accepted QR KOT print failed:",error.message));
+        }
+        showProfileToast(accepting?"QR order accepted and sent to the kitchen.":"QR order marked ready.");
+        const refreshes=[updateOrdersTable(true,false)];
+        if(returnToTableView)refreshes.push(loadTables());
+        else refreshes.push(viewOrder(orderId));
+        if(appSettings.kotEnabled!==false&&hasPermission("kitchen","view"))refreshes.push(loadKOT(false));
+        await Promise.allSettled(refreshes);
     } catch (error) {
         alert(error.message || "Could not update this QR order.");
     }
@@ -5354,11 +5552,11 @@ async function submitCancelOrder() {
     try {
         await api(`/orders/${orderId}/cancel`, { method: "PUT", body: JSON.stringify({ reason }) });
         closeCancelOrderDialog();
-        await updateOrdersTable();
-        await loadTables();
-        if (hasPermission("dashboard", "view")) await updateDashboard();
-        if (window.selectedOrderId === orderId) await viewOrder(orderId);
         showProfileToast(isVoidAction ? "Order voided and recorded." : "Order cancelled and recorded.");
+        const refreshes=[updateOrdersTable(),loadTables()];
+        if(hasPermission("dashboard","view"))refreshes.push(updateDashboard());
+        if(window.selectedOrderId===orderId)refreshes.push(viewOrder(orderId));
+        await Promise.allSettled(refreshes);
     } catch (error) {
         if (errorBox) { errorBox.textContent = error.message || "Could not cancel this order."; errorBox.hidden = false; }
     } finally {
@@ -8934,8 +9132,6 @@ function updateBillingAdjustmentSummary(){
 async function editOpenOrder(orderId) {
     try {
         const data = await api(`/orders/${orderId}`);
-        try { data.paymentSummary = await api(`/orders/${orderId}/payment-summary`); }
-        catch (_) { data.paymentSummary = null; }
         const status=String(data.order?.status||"").toLowerCase();
         const isClosed=status==='completed';
         const canEditClosed=isClosed&&(data.order?.bill_printed_at?hasPermission('orders','edit_after_print'):hasPermission('orders','edit_closed'));
@@ -12694,9 +12890,9 @@ function renderQrHeroImages(unsaved=false){
     if(count)count.textContent=tableQrMenuHeroImages.length+"/6";
     if(uploadButton)uploadButton.disabled=tableQrMenuHeroImages.length>=6;
     if(!tableQrMenuHeroImages.length){
-        grid.innerHTML='<div class="qr-hero-empty">No photos added. The existing welcome artwork will be shown.</div>';
+        grid.innerHTML='<div class="qr-hero-empty">No cover photo added. The default cafe artwork will be shown.</div>';
     }else{
-        grid.innerHTML=tableQrMenuHeroImages.map((image,index)=>'<article class="qr-hero-image-card"><img src="'+esc(image)+'" alt="QR menu hero image '+(index+1)+'" loading="lazy"><div class="qr-hero-image-card-footer"><span>Image '+(index+1)+'</span><div class="qr-hero-image-actions"><button type="button" '+(index===0?'disabled':'')+' title="Move image earlier" aria-label="Move image '+(index+1)+' earlier" onclick="moveQrHeroImage('+index+',-1)">↑</button><button type="button" '+(index===tableQrMenuHeroImages.length-1?'disabled':'')+' title="Move image later" aria-label="Move image '+(index+1)+' later" onclick="moveQrHeroImage('+index+',1)">↓</button><button type="button" class="qr-hero-remove" title="Remove image" aria-label="Remove image '+(index+1)+'" onclick="removeQrHeroImage('+index+')">×</button></div></div></article>').join("");
+        grid.innerHTML=tableQrMenuHeroImages.map((image,index)=>'<article class="qr-hero-image-card"><img src="'+esc(image)+'" alt="QR menu cover image '+(index+1)+'" loading="lazy"><div class="qr-hero-image-card-footer"><span>Image '+(index+1)+'</span><div class="qr-hero-image-actions"><button type="button" '+(index===0?'disabled':'')+' title="Move image earlier" aria-label="Move image '+(index+1)+' earlier" onclick="moveQrHeroImage('+index+',-1)">↑</button><button type="button" '+(index===tableQrMenuHeroImages.length-1?'disabled':'')+' title="Move image later" aria-label="Move image '+(index+1)+' later" onclick="moveQrHeroImage('+index+',1)">↓</button><button type="button" class="qr-hero-remove" title="Remove image" aria-label="Remove image '+(index+1)+'" onclick="removeQrHeroImage('+index+')">×</button></div></div></article>').join("");
     }
     if(note)note.textContent=(unsaved?"Unsaved image changes — save them to update the guest menu. ":"")+"Add up to 6 JPG, PNG or WebP images, up to 200 KB each after compression. Use the arrows to choose their order.";
 }

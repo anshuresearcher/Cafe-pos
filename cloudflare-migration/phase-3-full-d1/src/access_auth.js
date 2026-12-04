@@ -9,6 +9,8 @@ const AUTH_SERVICE_SCOPES = new Set([
 ]);
 
 const BUILT_IN_ACCESS_PROFILES = new Set(["slash ops", "admin", "manager", "cashier"]);
+const ACTIVE_BUSINESS_CACHE_TTL_MS = 15_000;
+const activeBusinessCache = new Map();
 
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -45,6 +47,7 @@ function authPathScope(path, method) {
   if (path === "/v1/auth/public/session" && method === "GET") return "auth.public.session.read";
   if (path === "/v1/auth/public/session" && method === "DELETE") return "auth.public.session.write";
   if (path === "/v1/auth/public/business-enabled" && method === "GET") return "auth.public.business.read";
+  if (path === "/v1/auth/public/businesses" && method === "GET") return "auth.public.business.read";
   if (path === "/v1/auth/device" && method === "GET") return "auth.device.read";
   if (path === "/v1/auth/users" && method === "GET") return "auth.users.read";
   if (path === "/v1/auth/login-user" && method === "POST") return "auth.login.read";
@@ -938,6 +941,16 @@ async function handlePublicD1Auth(request, env, claims, path, url, configuredBus
     return json({ enabled: await isBusinessEnabled(env, businessId, configuredBusinessIds) });
   }
 
+  if (path === "/v1/auth/public/businesses" && method === "GET") {
+    if (String(env.D1_ALLOW_ALL_ACTIVE_BUSINESSES || "").toLowerCase() !== "true") {
+      return json({ error: "Active business directory is disabled" }, 404);
+    }
+    const result = await env.DB.prepare("SELECT id FROM businesses WHERE active = 1 ORDER BY id").all();
+    const businessIds = (result.results || []).map((row) => Number(row.id))
+      .filter((id) => Number.isSafeInteger(id) && id > 0);
+    return json({ businessIds });
+  }
+
   if (path === "/v1/auth/public/device" && method === "GET") {
     const deviceId = String(url.searchParams.get("device_id") || "").trim().slice(0, 128);
     if (!deviceId) return json({ error: "Device ID is required" }, 400);
@@ -1086,6 +1099,27 @@ async function createBusinessInD1(request, env) {
 async function isBusinessEnabled(env, businessId, configuredBusinessIds) {
   const id = Number(businessId);
   if (!Number.isSafeInteger(id) || id <= 0) return false;
+  if (String(env.D1_ALLOW_ALL_ACTIVE_BUSINESSES || "").toLowerCase() === "true") {
+    const now = Date.now();
+    const cachedUntil = activeBusinessCache.get(id) || 0;
+    if (cachedUntil > now) return true;
+    if (cachedUntil) activeBusinessCache.delete(id);
+    try {
+      const row = await env.DB.prepare(
+        "SELECT 1 AS enabled FROM businesses WHERE id = ? AND active = 1 LIMIT 1",
+      ).bind(id).first();
+      if (!row?.enabled) return false;
+      if (activeBusinessCache.size > 2000) {
+        for (const [cachedId, expiresAt] of activeBusinessCache) {
+          if (expiresAt <= now) activeBusinessCache.delete(cachedId);
+        }
+      }
+      activeBusinessCache.set(id, now + ACTIVE_BUSINESS_CACHE_TTL_MS);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   if (configuredBusinessIds.has(id)) return true;
   try {
     const row = await env.DB.prepare(`SELECT 1 AS enabled FROM d1_onboarded_businesses o

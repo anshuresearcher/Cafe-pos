@@ -10,6 +10,8 @@ import { createPublicQrOrder } from "./public_qr_orders.js";
 import { AUTH_SERVICE_SCOPES, accessPathScope, authPathScope, handleAuthService, handlePublicD1Auth, handleD1Access, deviceAdminPathScope, handleD1DeviceAdmin } from "./access_auth.js";
 
 const MAX_PAGE_SIZE = 99;
+const ACTIVE_BUSINESS_CACHE_TTL_MS = 15_000;
+const activeBusinessCache = new Map();
 
 function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
@@ -47,6 +49,27 @@ function allowedBusinesses(env) {
 async function isBusinessEnabled(env, businessId, configured = allowedBusinesses(env)) {
   const id = Number(businessId);
   if (!Number.isSafeInteger(id) || id <= 0) return false;
+  if (String(env.D1_ALLOW_ALL_ACTIVE_BUSINESSES || "").toLowerCase() === "true") {
+    const now = Date.now();
+    const cachedUntil = activeBusinessCache.get(id) || 0;
+    if (cachedUntil > now) return true;
+    if (cachedUntil) activeBusinessCache.delete(id);
+    try {
+      const row = await env.DB.prepare(
+        "SELECT 1 AS enabled FROM businesses WHERE id = ? AND active = 1 LIMIT 1",
+      ).bind(id).first();
+      if (!row?.enabled) return false;
+      if (activeBusinessCache.size > 2000) {
+        for (const [cachedId, expiresAt] of activeBusinessCache) {
+          if (expiresAt <= now) activeBusinessCache.delete(cachedId);
+        }
+      }
+      activeBusinessCache.set(id, now + ACTIVE_BUSINESS_CACHE_TTL_MS);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   if (configured.has(id)) return true;
   try {
     const row = await env.DB.prepare(`SELECT 1 AS enabled FROM d1_onboarded_businesses o
@@ -211,6 +234,23 @@ async function coordinatedWrite(request, env, businessId, bridgeClaims, operatio
         scope: String(bridgeClaims?.scope || ""),
       },
       body,
+    }),
+  }));
+}
+
+async function coordinatedPublicQrOrder(env, businessId, token, input) {
+  if (!env.ORDER_COORDINATOR) return json({ error: "D1 order coordination is not configured" }, 503);
+  const id = env.ORDER_COORDINATOR.idFromName("business:" + String(businessId));
+  const stub = env.ORDER_COORDINATOR.get(id);
+  return stub.fetch(new Request("https://order-coordinator.internal/run", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      operation: "create-public-qr-order",
+      businessId,
+      orderId: null,
+      claims: { sub: 0, business_id: Number(businessId), scope: "public_qr.create" },
+      body: { token: String(token || ""), input },
     }),
   }));
 }
@@ -2276,16 +2316,12 @@ async function handlePublicMenuRequest(request, env, token, suffix = "") {
       if (raw.length > 65536) return json({ error: "Invalid order request" }, 400, headers);
       const body = JSON.parse(raw || "{}");
       const url = new URL(request.url);
-      const result = await createPublicQrOrder(env, businessId, token, {
+      const coordinatorResponse = await coordinatedPublicQrOrder(env, businessId, token, {
         ...body,
         linkTableNumber: String(url.searchParams.get("table") || "").trim(),
       });
-      const status = Number(result?.status) || 200;
-      const { status: _status, ...payload } = result || {};
-      if (status >= 200 && status < 300 && payload?.success === true) {
-        await publishNotificationEvent(env, businessId, ["orders", "kitchen", "print"], "qr-order-change", payload?.order?.id || payload?.orderId);
-      }
-      return json(payload, status, headers);
+      const payload = await coordinatorResponse.json().catch(() => ({ error: "Could not place the QR order." }));
+      return json(payload, coordinatorResponse.status, headers);
     } catch {
       return json({ error: "Could not place the QR order." }, 400, headers);
     }
@@ -3559,7 +3595,8 @@ export class OrderCoordinator {
     const orderId = Number(payload.orderId);
     const claims = payload.claims && typeof payload.claims === "object" ? payload.claims : {};
     const operation = String(payload.operation || "");
-    const requiredScope = operation === "create-order" ? "new_order.create"
+    const requiredScope = operation === "create-public-qr-order" ? "public_qr.create"
+      : operation === "create-order" ? "new_order.create"
       : operation === "settle-order" ? "payments.create"
       : operation === "create-kot" ? "kitchen.print"
       : operation === "cancel-order" ? "orders.cancel"
@@ -3572,13 +3609,16 @@ export class OrderCoordinator {
       : operation === "create-invoice" ? "payments.create"
       : operation === "create-reservation" ? "reservations.create"
       : operation === "update-reservation-status" ? "reservations.edit" : "";
-    if (!requiredScope || claims.scope !== requiredScope
+    const isPublicQrOrder = operation === "create-public-qr-order" && Number(claims.sub) === 0;
+    const validSubject = isPublicQrOrder
+      ? claims.sub === 0
+      : Number.isSafeInteger(Number(claims.sub)) && Number(claims.sub) > 0;
+    if (!requiredScope || claims.scope !== requiredScope || !validSubject
       || Number(claims.business_id) !== businessId
-      || !Number.isSafeInteger(Number(claims.sub)) || Number(claims.sub) <= 0
       || !(await isBusinessEnabled(this.env, businessId))) {
       return json({ error: "Order coordination is not authorized" }, 403);
     }
-    if (!['create-order', 'create-invoice', 'create-reservation'].includes(operation) && (!Number.isSafeInteger(orderId) || orderId <= 0)) {
+    if (!['create-public-qr-order', 'create-order', 'create-invoice', 'create-reservation'].includes(operation) && (!Number.isSafeInteger(orderId) || orderId <= 0)) {
       return json({ error: "A valid order ID is required" }, 400);
     }
 
@@ -3587,7 +3627,9 @@ export class OrderCoordinator {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload.body && typeof payload.body === "object" ? payload.body : {}),
     });
-    const result = operation === "create-order"
+    const result = operation === "create-public-qr-order"
+      ? await createPublicQrOrder(this.env, businessId, String(payload.body?.token || ""), payload.body?.input)
+      : operation === "create-order"
       ? await createOpenOrder(actionRequest, this.env, businessId, claims)
       : operation === "create-invoice"
         ? await createManualInvoice(this.env, businessId, payload.body && typeof payload.body === "object" ? payload.body : {})
@@ -3615,7 +3657,8 @@ export class OrderCoordinator {
             ? await cancelOrder(actionRequest, this.env, businessId, claims, orderId)
             : await markOrderPrinted(this.env, businessId, claims, orderId);
     const resultStatus = Number(result?.status) || 500;
-    const notificationChannels = operation === "create-order" ? ["orders"]
+    const notificationChannels = operation === "create-public-qr-order" ? ["orders", "kitchen", "print"]
+      : operation === "create-order" ? ["orders"]
       : operation === "create-kot" ? ["kitchen", "print"]
         : operation === "update-kot-status" ? ["kitchen"]
           : operation === "create-reservation" || operation === "update-reservation-status" ? ["reservations"]

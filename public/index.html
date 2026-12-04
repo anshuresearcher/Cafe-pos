@@ -433,6 +433,7 @@
                         </div>
 
                         <div class="profile-panel-list">
+                            <button type="button" class="profile-panel-item" onclick="openSwitchUserDialog()">⇄ Switch user</button>
                             <button type="button" class="profile-panel-item" onclick="profileAction('notification')">Test Notification</button>
                             <button type="button" class="profile-panel-item disabled" disabled title="Not available for this branch">Close Branch</button>
                             <button type="button" class="profile-panel-item" onclick="profileAction('sync')">Sync Data</button>
@@ -1099,9 +1100,9 @@
             </div>
             <div class="restaurant-menu-publisher-controls restaurant-menu-host-controls"><label for="publicMenuBaseUrl">QR address for phones</label><input id="publicMenuBaseUrl" type="url" placeholder="https://your-cafe-domain.com" oninput="updateRestaurantMenuLinkPreview()"><button type="button" class="table-action-btn" onclick="saveRestaurantMenuSettings()">Save QR address</button></div><div class="restaurant-menu-publisher-controls restaurant-menu-url"><input id="publicMenuUrl" type="url" readonly placeholder="Your guest menu link will appear here"><button type="button" class="table-action-btn" onclick="copyRestaurantMenuUrl()">Copy base link</button></div>
             <section class="qr-hero-manager" aria-labelledby="qrHeroImagesHeading">
-              <div class="qr-hero-manager-head"><div><h4 id="qrHeroImagesHeading">QR menu hero images <span id="qrHeroImageCount" class="qr-hero-image-count">0/6</span></h4><p>Photos rotate automatically inside the large welcome banner at the top of your guest menu.</p></div><div><input id="qrHeroImageFiles" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden onchange="addQrHeroImages(this)"><button id="qrHeroUploadButton" type="button" class="table-action-btn" onclick="document.getElementById('qrHeroImageFiles').click()">＋ Add photos</button> <button type="button" class="big-btn" onclick="saveRestaurantMenuSettings()">Save hero images</button></div></div>
-              <div id="qrHeroImageList" class="qr-hero-image-grid"><div class="qr-hero-empty">No photos added. The existing welcome artwork will be shown.</div></div>
-              <p id="qrHeroImageNote" class="qr-hero-manager-note">Add up to 6 JPG, PNG or WebP images, up to 200 KB each after compression. Use the arrows to choose their order, then save.</p>
+              <div class="qr-hero-manager-head"><div><h4 id="qrHeroImagesHeading">QR menu cover images <span id="qrHeroImageCount" class="qr-hero-image-count">0/6</span></h4><p>The first photo is the cover. Add up to six photos to rotate across the top of the guest menu.</p></div><div><input id="qrHeroImageFiles" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden onchange="addQrHeroImages(this)"><button id="qrHeroUploadButton" type="button" class="table-action-btn" onclick="document.getElementById('qrHeroImageFiles').click()">＋ Add cover photos</button> <button type="button" class="big-btn" onclick="saveRestaurantMenuSettings()">Save cover images</button></div></div>
+              <div id="qrHeroImageList" class="qr-hero-image-grid"><div class="qr-hero-empty">No cover photo added. The default cafe artwork will be shown.</div></div>
+              <p id="qrHeroImageNote" class="qr-hero-manager-note">Add up to 6 JPG, PNG or WebP images, up to 200 KB each after compression. The first image appears first; use the arrows to change the order, then save.</p>
             </section>
             <div id="publicMenuStatus" class="restaurant-menu-state" aria-live="polite">Loading guest menu settings…</div>
             <p id="publicMenuHostNote" class="restaurant-menu-host-note" hidden></p>
@@ -3347,6 +3348,26 @@ Visit Again 😊</p>
         <div class="form-group"><label id="cancelOrderReasonLabel" for="cancelOrderReason">Reason</label><select id="cancelOrderReason"></select></div>
         <p id="cancelOrderDialogError" class="cancel-order-error" role="alert" hidden></p>
         <div class="modal-actions"><button type="button" class="table-action-btn" onclick="closeCancelOrderDialog()">Keep order</button><button type="button" class="cancel-btn" id="confirmCancelOrderButton" onclick="submitCancelOrder()">Cancel order</button></div>
+    </div>
+</div>
+
+<div id="switchUserModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="switchUserDialogTitle" aria-hidden="true">
+    <div class="modal-content switch-user-dialog">
+        <div class="modal-heading">
+            <div><span class="module-eyebrow">STAFF ACCESS</span><h2 id="switchUserDialogTitle">Switch user</h2></div>
+            <button type="button" class="close-btn" onclick="closeSwitchUserDialog()" aria-label="Close user switcher">✕</button>
+        </div>
+        <div class="switch-user-business"><small>Current business</small><strong id="switchUserBusinessName">Cafe</strong></div>
+        <div id="switchUserPickerStep">
+            <p class="switch-user-help">Choose a staff member in this business.</p>
+            <div id="switchUserList" class="switch-user-list" aria-label="Business users"></div>
+        </div>
+        <form id="switchUserPasswordStep" hidden onsubmit="submitSwitchUser(event)">
+            <p class="switch-user-help">Sign in as <strong id="switchUserSelectedName">User</strong>.</p>
+            <div class="form-group"><label for="switchUserPassword">Password</label><input id="switchUserPassword" type="password" autocomplete="current-password" required></div>
+            <div class="switch-user-actions"><button type="button" class="table-action-btn" onclick="backToSwitchUserPicker()">Back</button><button type="submit" id="switchUserConfirmButton" class="big-btn">Switch user</button></div>
+        </form>
+        <p id="switchUserError" class="switch-user-error" role="alert" aria-live="polite" hidden></p>
     </div>
 </div>
 
