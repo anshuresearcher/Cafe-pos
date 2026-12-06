@@ -602,7 +602,7 @@ async function getCustomerOrderActivity(env, businessId, customerId) {
 
 function normalizeBillingAdjustment(row) {
   if (!row) return row;
-  return { ...row, active: Boolean(row.active), value: Number(row.value || 0) };
+  return { ...row, active: Boolean(row.active), value: Number(row.value || 0), reason_required: row.reason_required === undefined ? true : Boolean(row.reason_required) };
 }
 
 const DEFAULT_POS_CHANNELS = [
@@ -1238,7 +1238,10 @@ async function handleTables(request, env, businessId, path) {
       const settings = await readMenuSettings(env, businessId);
       const metadata = settings.restaurantTableMetadata && typeof settings.restaurantTableMetadata === "object" ? { ...settings.restaurantTableMetadata } : {};
       const oldMeta = metadata[String(current.table_number)] && typeof metadata[String(current.table_number)] === "object" ? metadata[String(current.table_number)] : {};
-      const nextMeta = { ...(areaId ? { areaId } : {}), ...(oldMeta.isTemporary === true ? { isTemporary: true, serverName: String(oldMeta.serverName || "SYSTEM"), createdAt: String(oldMeta.createdAt || new Date().toISOString()) } : {}) };
+      const serverName = Object.prototype.hasOwnProperty.call(body, "serverName")
+        ? String(body.serverName || "").trim().slice(0, 160)
+        : String(oldMeta.serverName || "").trim().slice(0, 160);
+      const nextMeta = { ...(areaId ? { areaId } : {}), ...(serverName ? { serverName } : {}), ...(oldMeta.isTemporary === true ? { isTemporary: true, serverName: serverName || "SYSTEM", createdAt: String(oldMeta.createdAt || new Date().toISOString()) } : {}) };
       const row = await env.DB.prepare("UPDATE restaurant_tables SET table_number = ?, capacity = ? WHERE id = ? AND business_id = ? RETURNING *").bind(tableNumber, capacity, id, businessId).first();
       if (!row) return json({ error: "Table not found" }, 404);
       delete metadata[String(current.table_number)];
@@ -2688,10 +2691,10 @@ async function handleBillingAdjustments(request, env, businessId, path) {
       const body = JSON.parse(raw || "{}");
       const validated = await validateBillingAdjustment(body, env, businessId);
       const row = await env.DB.prepare(
-        "INSERT INTO billing_adjustments (name, kind, calculation, value, applies_to, description, active, business_id, application_level) " +
-        "VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?) RETURNING *"
+        "INSERT INTO billing_adjustments (name, kind, calculation, value, applies_to, description, active, business_id, application_level, reason_required) " +
+        "VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?) RETURNING *"
       ).bind(validated.name, validated.kind, validated.calculation, validated.value, validated.appliesTo, validated.description,
-        businessId, validated.applicationLevel).first();
+        businessId, validated.applicationLevel, validated.reasonRequired ? 1 : 0).first();
       return json(normalizeBillingAdjustment(row), 201);
     } catch (error) {
       const message = String(error?.message || "");
@@ -2714,9 +2717,9 @@ async function handleBillingAdjustments(request, env, businessId, path) {
       const validated = await validateBillingAdjustment(body, env, businessId);
       const row = await env.DB.prepare(
         "UPDATE billing_adjustments SET name = ?, kind = ?, calculation = ?, value = ?, applies_to = ?, description = ?, " +
-        "application_level = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND business_id = ? RETURNING *"
+        "application_level = ?, reason_required = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND business_id = ? RETURNING *"
       ).bind(validated.name, validated.kind, validated.calculation, validated.value, validated.appliesTo, validated.description,
-        validated.applicationLevel, id, businessId).first();
+        validated.applicationLevel, validated.reasonRequired ? 1 : 0, id, businessId).first();
       return row ? json(normalizeBillingAdjustment(row)) : json({ error: "Billing adjustment not found" }, 404);
     } catch (error) {
       const message = String(error?.message || "");
@@ -2738,6 +2741,8 @@ async function validateBillingAdjustment(body, env, businessId) {
   const applicationLevel = kind === "discount" && String(body.applicationLevel || "order").toLowerCase() === "item" ? "item" : "order";
   const calculationInput = String(body.valueType || body.calculation || "amount").toLowerCase();
   const calculation = calculationInput === "percent" ? "percent" : "fixed";
+  const reasonRequiredValue = body.reasonRequired ?? body.reason_required;
+  const reasonRequired = kind === "discount" && reasonRequiredValue !== false && reasonRequiredValue !== 0 && String(reasonRequiredValue).toLowerCase() !== "false";
   const value = Number(body.value);
   const appliesTo = String(body.appliesTo || "all").trim().toLowerCase().replace(/[\s-]+/g, "_");
   const settingsRow = await env.DB.prepare("SELECT settings FROM app_settings WHERE business_id = ? LIMIT 1").bind(businessId).first();
@@ -2748,7 +2753,7 @@ async function validateBillingAdjustment(body, env, businessId) {
   if (appliesTo !== "all" && !activeChannels(settings).some((channel) => channel.key === appliesTo)) {
     throw Object.assign(new Error("Choose an active sale channel for this discount or charge"), { status: 400 });
   }
-  return { name, kind, calculation, value, appliesTo, description: String(body.description || "").trim().slice(0, 500) || null, applicationLevel };
+  return { name, kind, calculation, value, appliesTo, description: String(body.description || "").trim().slice(0, 500) || null, applicationLevel, reasonRequired };
 }
 
 async function handle(request, env) {
@@ -3658,11 +3663,12 @@ export class OrderCoordinator {
             : await markOrderPrinted(this.env, businessId, claims, orderId);
     const resultStatus = Number(result?.status) || 500;
     const notificationChannels = operation === "create-public-qr-order" ? ["orders", "kitchen", "print"]
-      : operation === "create-order" ? ["orders"]
+      : operation === "create-order" ? (payload.body?.createKot === true ? ["orders", "kitchen", "print"] : ["orders"])
       : operation === "create-kot" ? ["kitchen", "print"]
         : operation === "update-kot-status" ? ["kitchen"]
           : operation === "create-reservation" || operation === "update-reservation-status" ? ["reservations"]
-            : ["orders", "kitchen"];
+            : operation === "update-order" && payload.body?.createKot === true ? ["orders", "kitchen", "print"]
+              : ["orders", "kitchen"];
     if (resultStatus >= 200 && resultStatus < 300) {
       const notificationId = result?.order?.id || result?.id || result?.order_id || orderId;
       await publishNotificationEvent(this.env, businessId, notificationChannels, operation, notificationId);

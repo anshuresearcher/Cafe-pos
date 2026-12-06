@@ -1240,10 +1240,21 @@ async function featurePermissionsForRequest(req) {
         if (hasDiscount || body.itemDiscounts || body.item_discounts) add("apply_discount");
         if (body.chargeAdjustmentId || body.charge_amount !== undefined) add("edit_charge");
         const orderId = Number(path.match(/^\/orders\/(\d+)/)?.[1]);
-        const state = Number.isInteger(orderId) && orderId > 0 && Number(req.user?.business_id) > 0
-            && !restoreRequest
-            ? (await pool.query("SELECT status,bill_printed_at,customer_id,public_tracking_token FROM orders WHERE id=$1 AND business_id=$2", [orderId, Number(req.user.business_id)])).rows[0]
-            : null;
+        let state = null;
+        if (Number.isInteger(orderId) && orderId > 0 && Number(req.user?.business_id) > 0 && !restoreRequest) {
+            if (d1StagingPosEnabledForRequest(req)) {
+                // D1-routed orders may not exist in PostgreSQL. Read from the same
+                // Worker that handles the write so feature checks use the right state.
+                const d1Order = await fetchD1StagingPos(req, "pos/orders/" + orderId, "orders.view");
+                if (d1Order.status >= 200 && d1Order.status < 300) state = d1Order.body?.order || null;
+                else if (d1Order.status !== 404) throw new Error("Could not verify order permissions in D1.");
+            } else {
+                state = (await pool.query(
+                    "SELECT status,bill_printed_at,customer_id,public_tracking_token FROM orders WHERE id=$1 AND business_id=$2",
+                    [orderId, Number(req.user.business_id)]
+                )).rows[0] || null;
+            }
+        }
         const isClosed = String(state?.status || "").toLowerCase() === "completed";
         const billPrinted = Boolean(state?.bill_printed_at);
         if (isClosed) add("update_closed_orders");
@@ -1850,6 +1861,7 @@ async function ensureBusinessTables() {
         )
     `);
     await pool.query(`ALTER TABLE billing_adjustments ADD COLUMN IF NOT EXISTS application_level VARCHAR(20) NOT NULL DEFAULT 'order'`);
+    await pool.query(`ALTER TABLE billing_adjustments ADD COLUMN IF NOT EXISTS reason_required BOOLEAN NOT NULL DEFAULT TRUE`);
 
     console.log('✅ Business extensions ready');
 }
@@ -4200,10 +4212,8 @@ app.use("/api", async (req, res, next) => {
                         ? "You do not have permission to edit a printed bill."
                         : "Only the business owner or a user with closed-bill editing can edit this closed bill." });
                 }
-            } else if (orderStatus === "ready" && isQrOrder) {
+            } else if (["open", "pending", "preparing", "ready"].includes(orderStatus) && isQrOrder) {
                 if (!canEditOpen) return res.status(403).json({ error: "You do not have permission to edit open orders." });
-            } else if (["pending", "preparing"].includes(orderStatus) && isQrOrder) {
-                return res.status(409).json({ error: "QR orders must be accepted and marked ready before checkout." });
             } else if (orderStatus === "open") {
                 if (!canEditOpen) return res.status(403).json({ error: "You do not have permission to edit open orders." });
             } else {
@@ -5798,6 +5808,9 @@ app.put(
             const settings = await readRestaurantTableSettings(client, businessId, true);
             const oldMeta = settings.restaurantTableMetadata?.[String(current.table_number)] || {};
             const areaId = await validateRestaurantTableArea(client, businessId, req.body.areaId);
+            const serverName = Object.prototype.hasOwnProperty.call(req.body || {}, "serverName")
+                ? String(req.body.serverName || "").trim().slice(0, 160)
+                : String(oldMeta.serverName || "").trim().slice(0, 160);
             const result = await client.query(`
                 UPDATE restaurant_tables
                 SET table_number = $1, capacity = $2
@@ -5806,7 +5819,8 @@ app.put(
             `, [n, c, req.params.id, businessId]);
             const nextMeta = {
                 ...(areaId ? { areaId } : {}),
-                ...(oldMeta.isTemporary === true ? { isTemporary: true, serverName: String(oldMeta.serverName || "SYSTEM"), createdAt: String(oldMeta.createdAt || new Date().toISOString()) } : {})
+                ...(serverName ? { serverName } : {}),
+                ...(oldMeta.isTemporary === true ? { isTemporary: true, serverName: serverName || "SYSTEM", createdAt: String(oldMeta.createdAt || new Date().toISOString()) } : {})
             };
             await saveRestaurantTableMetadata(client, businessId, n, Object.keys(nextMeta).length ? nextMeta : null, String(current.table_number));
             await client.query("COMMIT");
@@ -10895,6 +10909,8 @@ app.post("/api/billing-adjustments", async (req, res) => {
         const typeInput = String(req.body.type || req.body.kind || "discount").toLowerCase();
         const type = ["discount", "charge"].includes(typeInput) ? typeInput : "discount";
         const applicationLevel = type === "discount" && String(req.body.applicationLevel || "order").toLowerCase() === "item" ? "item" : "order";
+        const reasonRequiredInput = req.body.reasonRequired ?? req.body.reason_required;
+        const reasonRequired = type === "discount" && reasonRequiredInput !== false && reasonRequiredInput !== 0 && String(reasonRequiredInput).toLowerCase() !== "false";
         const calculationInput = String(req.body.valueType || req.body.calculation || "amount").toLowerCase();
         const isPercent = calculationInput === "percent";
         const storedCalculation = isPercent ? "percent" : (schema.legacy ? "fixed" : "amount");
@@ -10913,10 +10929,10 @@ app.post("/api/billing-adjustments", async (req, res) => {
 
         const result = await pool.query(`
             INSERT INTO billing_adjustments
-            (name,${schema.kindColumn},${schema.calculationColumn},value,applies_to,description,active,business_id,application_level)
-            VALUES($1,$2,$3,$4,$5,$6,TRUE,$7,$8)
+            (name,${schema.kindColumn},${schema.calculationColumn},value,applies_to,description,active,business_id,application_level,reason_required)
+            VALUES($1,$2,$3,$4,$5,$6,TRUE,$7,$8,$9)
             RETURNING *
-        `, [name,type,storedCalculation,value,appliesTo,description,businessId,applicationLevel]);
+        `, [name,type,storedCalculation,value,appliesTo,description,businessId,applicationLevel,reasonRequired]);
 
         res.status(201).json(result.rows[0]);
     } catch (e) {
@@ -10937,6 +10953,8 @@ app.put("/api/billing-adjustments/:id", async (req, res) => {
         const typeInput = String(req.body.type || req.body.kind || "discount").toLowerCase();
         const type = ["discount", "charge"].includes(typeInput) ? typeInput : "discount";
         const applicationLevel = type === "discount" && String(req.body.applicationLevel || "order").toLowerCase() === "item" ? "item" : "order";
+        const reasonRequiredInput = req.body.reasonRequired ?? req.body.reason_required;
+        const reasonRequired = type === "discount" && reasonRequiredInput !== false && reasonRequiredInput !== 0 && String(reasonRequiredInput).toLowerCase() !== "false";
         const calculationInput = String(req.body.valueType || req.body.calculation || "amount").toLowerCase();
         const isPercent = calculationInput === "percent";
         const storedCalculation = isPercent ? "percent" : (schema.legacy ? "fixed" : "amount");
@@ -10955,10 +10973,10 @@ app.put("/api/billing-adjustments/:id", async (req, res) => {
 
         const result = await pool.query(`
             UPDATE billing_adjustments
-            SET name=$1,${schema.kindColumn}=$2,${schema.calculationColumn}=$3,value=$4,applies_to=$5,description=$6,application_level=$7,updated_at=CURRENT_TIMESTAMP
-            WHERE id=$8 AND business_id=$9
+            SET name=$1,${schema.kindColumn}=$2,${schema.calculationColumn}=$3,value=$4,applies_to=$5,description=$6,application_level=$7,reason_required=$8,updated_at=CURRENT_TIMESTAMP
+            WHERE id=$9 AND business_id=$10
             RETURNING *
-        `, [name,type,storedCalculation,value,appliesTo,description,applicationLevel,id,businessId]);
+        `, [name,type,storedCalculation,value,appliesTo,description,applicationLevel,reasonRequired,id,businessId]);
         if (!result.rows.length) return res.status(404).json({ error: "Billing adjustment not found" });
         res.json(result.rows[0]);
     } catch (e) {

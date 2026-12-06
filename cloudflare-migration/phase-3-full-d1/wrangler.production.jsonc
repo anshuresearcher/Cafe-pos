@@ -1,5 +1,5 @@
-// Deployed as an isolated Production Worker with all write gates off. Do not route
-// Vercel POS traffic here until the final scoped 1/18 import and cutover checks pass.
+// Production D1 Worker. Signed requests can use any active business in D1;
+// tenant sessions, device status, licenses, and permissions remain enforced.
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "slash-pos-full-d1-prod",
@@ -7,7 +7,8 @@
   "compatibility_date": "2026-11-24",
   "workers_dev": true,
   "vars": {
-    "STAGING_BUSINESS_IDS": "1,18",
+    "STAGING_BUSINESS_IDS": "*",
+    "D1_ALLOW_ALL_ACTIVE_BUSINESSES": "true",
     "D1_STAGING_ORDER_WRITES_ENABLED": "true",
     "D1_STAGING_PUBLIC_QR_ORDER_WRITES_ENABLED": "true",
     "D1_STAGING_PAYMENT_WRITES_ENABLED": "true",
@@ -18,7 +19,8 @@
     {
       "binding": "DB",
       "database_name": "cafe-pos-full-prod",
-      "database_id": "7339bfc7-3c63-4d72-a3fa-3003c90fabb6"
+      "database_id": "7339bfc7-3c63-4d72-a3fa-3003c90fabb6",
+      "remote": true 
     }
   ],
   "r2_buckets": [

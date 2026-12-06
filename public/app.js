@@ -176,6 +176,8 @@ const DEFAULT_NON_CHARGEABLE_REASONS = ["Complimentary", "Staff meal", "Customer
 function normalizeNonChargeableReasons(value) { return [...new Set((Array.isArray(value) ? value : []).map(reason => String(reason || "").trim().slice(0, 100)).filter(Boolean))].slice(0, 30); }
 const DEFAULT_CANCELLATION_REASONS = ["Customer request", "Duplicate order", "Item unavailable", "Other"];
 function normalizeCancellationReasons(value) { return [...new Set((Array.isArray(value) ? value : []).map(reason => String(reason || "").trim().slice(0, 120)).filter(Boolean))].slice(0, 30); }
+const DEFAULT_DISCOUNT_REASONS = ["Promotion", "Loyalty reward", "Service recovery", "Staff discount", "Other"];
+function normalizeDiscountReasons(value) { return [...new Set((Array.isArray(value) ? value : []).map(reason => String(reason || "").trim().slice(0, 120)).filter(Boolean))].slice(0, 30); }
 
 let appSettings = {
     restaurantName: "SLASH POS", businessLegalName: "", address: "", phone: "", gstin: "", fssai: "",
@@ -189,6 +191,7 @@ let appSettings = {
     qrOrderPrefix: "QR-", qrOrderSequenceStart: 1, qrOrderNumberPadding: 4, invoicePrefix: "INV-", invoiceSequenceStart: 1, invoiceNumberPadding: 6,
     nonChargeableReasons: DEFAULT_NON_CHARGEABLE_REASONS.slice(),
     cancellationReasons: DEFAULT_CANCELLATION_REASONS.slice(),
+    discountReasons: DEFAULT_DISCOUNT_REASONS.slice(),
     allowZeroAmount: false, roundTotals: false, totalRoundingMode: "none", logoUrl: "", upiId: "", receiptFont: "Arial", billPrintFontSize: 10, kotPrintFontSize: 12,
     printKitchenOnOrder: false, kotPrintMode: "never", printAllTicketsFromDevice: false, billCopies: 1, enableReceiptSound: false, openingTime: "09:00", closingTime: "23:00",
     defaultOrderType: "Takeaway", allowOrderNotes: true, showItemNotes: true, lowStockThreshold: 5,
@@ -1291,16 +1294,17 @@ function updateProfilePanelInfo(){
     if(panelInitial){
         panelInitial.textContent=initial;
     }
+
 }
 
 function toggleProfilePanel(){
     const panel=document.getElementById("profilePanel");
-    const btn=document.getElementById("profileAvatarBtn");
+    const buttons=document.querySelectorAll("#profileAvatarBtn");
     if(!panel) return;
     const isOpen=panel.classList.contains("open");
     if(isOpen){ closeProfilePanel(); } else {
         panel.classList.add("open");
-        btn?.setAttribute("aria-expanded","true");
+        buttons.forEach(btn=>btn.setAttribute("aria-expanded","true"));
         document.addEventListener("click",handleProfilePanelOutsideClick,true);
         document.addEventListener("keydown",handleProfilePanelEscape);
     }
@@ -1308,16 +1312,16 @@ function toggleProfilePanel(){
 
 function closeProfilePanel(){
     const panel=document.getElementById("profilePanel");
-    const btn=document.getElementById("profileAvatarBtn");
     panel?.classList.remove("open");
-    btn?.setAttribute("aria-expanded","false");
+    document.querySelectorAll("#profileAvatarBtn").forEach(btn=>btn.setAttribute("aria-expanded","false"));
     document.removeEventListener("click",handleProfilePanelOutsideClick,true);
     document.removeEventListener("keydown",handleProfilePanelEscape);
 }
 
 function handleProfilePanelOutsideClick(e){
     const widget=document.querySelector(".profile-widget");
-    if(widget && !widget.contains(e.target)) closeProfilePanel();
+    if(widget && widget.contains(e.target)) return;
+    closeProfilePanel();
 }
 
 function handleProfilePanelEscape(e){
@@ -1751,6 +1755,7 @@ const SETTINGS_FEATURES = [
     { key: "billing-rules", title: "Billing Rules", icon: "🧮", description: "Set payment, invoice numbering and bill rounding rules." },
     { key: "non-chargeable", title: "Non-chargeable Reasons", icon: "📝", description: "Choose the reasons staff can use for no-charge bills." },
     { key: "cancellation-reasons", title: "Cancellation Reasons", icon: "↩️", description: "Manage the reasons staff select when cancelling orders." },
+    { key: "discount-reasons", title: "Discount Reasons", icon: "％", description: "Manage the reasons staff select when a bill receives a discount." },
     { key: "printer-receipt", title: "Printer & Receipt", icon: "🖨️", description: "Set receipt branding, UPI details and print behavior." },
     { key: "operations", title: "Operations", icon: "🕒", description: "Set opening hours, order type and order note behavior." },
     { key: "alerts-customer-experience", title: "Alert & Customer Experience", icon: "🔔", description: "Set customer messages, KOT alerts and QR table-service notifications and sounds." },
@@ -2467,6 +2472,13 @@ function getBillingBreakdown() {
     const discountPlan = marketingDiscountPlan(effectiveDiscountRule, remainingLines);
     const orderDiscount = discountPlan.discount;
     const discount = itemDiscount + orderDiscount;
+    const itemDiscountRequiresReason = cart.some(item => {
+        const ruleId=Number(item.itemDiscountRuleId)||0;
+        const rule=ruleId?getSelectedBillingAdjustment(ruleId):null;
+        return ruleId>0&&rule?.reason_required!==false;
+    });
+    const orderDiscountRequiresReason = orderDiscount>0 && (hasManualDiscount || !effectiveDiscountRule || effectiveDiscountRule.reason_required!==false);
+    const discountReasonRequired = Boolean((itemDiscount>0&&itemDiscountRequiresReason)||(orderDiscount>0&&orderDiscountRequiresReason));
     const marketingEligibility = !hasManualDiscount && discountRule?.source === "marketing"
         ? marketingDealCartEligibility(discountRule, remainingLines)
         : null;
@@ -2519,6 +2531,8 @@ function getBillingBreakdown() {
     return {
         subtotal, discount, orderDiscount, itemDiscount, itemDiscounts, serviceCharge, gst, inclusiveTax, exclusiveTax,
         total, unroundedTotal, roundingAdjustment: total - unroundedTotal, roundingMode, taxable, gstRate: null, taxesByRate, taxBreakdown,
+        discountReason: String(document.getElementById("billingDiscountReason") ? document.getElementById("billingDiscountReason").value : currentOpenOrderData?.order?.discount_adjustment_name || "").trim(),
+        discountReasonRequired,
         discountId: hasManualDiscount || discountRule?.source === "marketing" ? null : discountRule?.id || null,
         chargeId: hasManualCharge ? null : chargeRule?.id || null,
         discountName: hasManualDiscount ? "Manual discount" : discountRule?.source === "marketing" ? (marketingDealApplied ? String(discountRule.name || "") : "") : (discountRule?.name || (itemDiscount>0?"Item discounts":"")),
@@ -2559,6 +2573,10 @@ function updateBill() {
 
 
     setText("discountAmount", money(b.discount));
+    const discountReasonWrap = document.getElementById("billingDiscountReasonWrap");
+    if (discountReasonWrap) discountReasonWrap.hidden = Number(b.discount || 0) <= 0;
+    const discountReasonHint=document.getElementById("billingDiscountReasonHint");
+    if(discountReasonHint)discountReasonHint.textContent=b.discountReasonRequired?"Required for this discount":"Optional for this discount";
     setText("serviceChargeAmount", money(b.serviceCharge));
     const roundingRow = document.getElementById("billingRoundingRow");
     if (roundingRow) roundingRow.style.display = Math.abs(Number(b.roundingAdjustment || 0)) < 0.005 ? "none" : "flex";
@@ -2878,6 +2896,8 @@ function clearNewOrderDraft() {
 function resetBillingOverrideFields(){
     billingOverrideBaseline = { discount: null, charge: null };
     ["billingDiscountOverride","billingChargeOverride"].forEach(id=>{const input=document.getElementById(id);if(input)input.value="";});
+    const discountReason=document.getElementById("billingDiscountReason");
+    if(discountReason)discountReason.value="";
 }
 
 function setBillingOverrideFieldsFromOrder(order){
@@ -3681,6 +3701,7 @@ async function openPayment() {
     if (!newOrderPage.classList.contains("active-page") || !cart.length) return;
 
     const breakdown = getCurrentCheckoutBreakdown();
+    if (!validateBillingDiscountReason(breakdown)) return;
     paymentDueNow = Math.max(0, Number(breakdown.total || 0) - paymentCollectedSoFar);
     paymentCategory = "full";
     selectedPaymentMethod = preferredPaymentMethod();
@@ -3870,6 +3891,7 @@ async function completeOrder(paymentMethod, paymentOptions = {}) {
     if (invalidOpenItem) return alert("Enter a valid name and price for each open item.");
     if(canKitchenReceiveKOTAlerts())primeKOTAlertAudio();
     const b = getCurrentCheckoutBreakdown();
+    if (!validateBillingDiscountReason(b)) return;
     const subtotal = b.subtotal;
     const gst = b.gst;
     const total = b.total;
@@ -3898,7 +3920,8 @@ async function completeOrder(paymentMethod, paymentOptions = {}) {
             discount: b.orderDiscount, serviceCharge: b.serviceCharge,
             discountOverride: b.discountOverride, chargeOverride: b.chargeOverride,
             discountAdjustmentId: b.discountId, chargeAdjustmentId: b.chargeId,
-            discountAdjustmentName: b.orderDiscount > 0 ? b.discountName || null : null,
+            discountReason: b.discount > 0 ? b.discountReason || null : null,
+            discountAdjustmentName: b.discount > 0 ? b.discountReason || b.discountName || null : null,
             chargeAdjustmentName: b.serviceCharge > 0 ? b.chargeName || null : null,
             marketingDealId: b.marketingDealId, marketingDealName: b.marketingDealName,
             notes: document.getElementById("billingOrderNotes")?.value.trim() || null,
@@ -4055,6 +4078,7 @@ async function saveOpenOrder(options = {}) {
 
     const subtotal = calculateSubtotal();
     const b = getBillingBreakdown();
+    if (!validateBillingDiscountReason(b)) return { success: false };
     const tableNumber = document.getElementById("tableNumber")?.value || null;
     const items = cart.map(item => ({
         menuId: item.id,
@@ -4102,7 +4126,8 @@ async function saveOpenOrder(options = {}) {
                     chargeOverride: b.chargeOverride,
                     discountAdjustmentId: b.discountId,
                     chargeAdjustmentId: b.chargeId,
-                    discountAdjustmentName: b.orderDiscount > 0 ? b.discountName || null : null,
+                    discountReason: b.discount > 0 ? b.discountReason || null : null,
+                    discountAdjustmentName: b.discount > 0 ? b.discountReason || b.discountName || null : null,
                     chargeAdjustmentName: b.serviceCharge > 0 ? b.chargeName || null : null,
                     marketingDealId: b.marketingDealId,
                     marketingDealName: b.marketingDealName,
@@ -4124,7 +4149,7 @@ async function saveOpenOrder(options = {}) {
             const refreshes=[loadTables(),updateOrdersTable()];
             if(hasPermission("dashboard","view"))refreshes.push(updateDashboard());
             await Promise.allSettled(refreshes);
-            if (manualKotPrint) await printBillingKOTForOrder(result.order.id,options.printWindow||null);
+            if (manualKotPrint) await printBillingKOTForOrder(result.order.id);
             else if (createKotForSave) Promise.resolve().then(() => printKOT(result.order.id,undefined,undefined,{auto:true})).catch(error => console.warn("Kitchen ticket print failed:", error));
             return { success: true, orderId: Number(result.order.id) };
         }
@@ -4139,7 +4164,8 @@ async function saveOpenOrder(options = {}) {
                 discount: b.orderDiscount, serviceCharge: b.serviceCharge,
                 discountOverride: b.discountOverride, chargeOverride: b.chargeOverride,
                 discountAdjustmentId: b.discountId, chargeAdjustmentId: b.chargeId,
-                discountAdjustmentName: b.orderDiscount > 0 ? b.discountName || null : null,
+                discountReason: b.discount > 0 ? b.discountReason || null : null,
+                discountAdjustmentName: b.discount > 0 ? b.discountReason || b.discountName || null : null,
                 chargeAdjustmentName: b.serviceCharge > 0 ? b.chargeName || null : null,
                 marketingDealId: b.marketingDealId,
                 marketingDealName: b.marketingDealName,
@@ -4158,7 +4184,7 @@ async function saveOpenOrder(options = {}) {
         const refreshes=[loadTables(),updateOrdersTable()];
         if(hasPermission("dashboard","view"))refreshes.push(updateDashboard());
         await Promise.allSettled(refreshes);
-        if (manualKotPrint) await printBillingKOTForOrder(result.order.id,options.printWindow||null);
+        if (manualKotPrint) await printBillingKOTForOrder(result.order.id);
         else if (appSettings.kotEnabled !== false && orderKotPrintMode === "save") Promise.resolve().then(() => printKOT(result.order.id,undefined,undefined,{auto:true})).catch(error => console.warn("Kitchen ticket print failed:", error));
         return { success: true, orderId: Number(result.order.id) };
     } catch (error) {
@@ -4169,24 +4195,22 @@ async function saveOpenOrder(options = {}) {
     }
 }
 
-async function printBillingKOTForOrder(orderId,printWindow=null){
+async function printBillingKOTForOrder(orderId){
     const id=Number(orderId);
     try{
         if(!Number.isSafeInteger(id)||id<=0)throw new Error("Save the order before printing its KOT.");
         if(appSettings.kotEnabled===false)throw new Error("KOT printing is disabled in Settings.");
         const result=await api(`/orders/${id}/kot`,{method:"POST",body:JSON.stringify({forcePrint:true})});
         if(result?.queued){
-            if(printWindow&&!printWindow.closed)printWindow.close();
-            showProfileToast("KOT queued for counter printing.");
+            showProfileToast("KOT sent to the mapped counter printer queue.");
             return result;
         }
-        const printed=await printKOT(id,undefined,undefined,{printWindow});
-        if(printWindow&&!printWindow.closed&&!printed?.printWindowOpen)printWindow.close();
+        const printed=await printKOT(id,undefined,undefined,{quiet:true});
+        if(printed?.success)showProfileToast("KOT sent successfully to the mapped kitchen printer(s).");
         return printed;
     }catch(error){
-        if(printWindow&&!printWindow.closed)printWindow.close();
         console.error("Billing KOT print failed:",error);
-        alert("Unable to print KOT: "+(error.message||"Please check the printer and try again."));
+        showProfileToast("KOT print failed: "+(error.message||"Check the mapped printer and try again."));
         return {success:false,error};
     }
 }
@@ -4197,21 +4221,15 @@ async function printBillingKOT(){
     const button=document.getElementById("billingKotBtn");
     if(button?.disabled)return;
     if(button)button.disabled=true;
-    const printWindow=window.open("","_blank","width=420,height=700");
-    if(printWindow){
-        printWindow.document.write("<!doctype html><title>Preparing KOT</title><body style='font:16px Arial;padding:24px'>Preparing kitchen ticket…</body>");
-        printWindow.document.close();
-    }
     try{
     if(cart.length){
-        const result=await saveOpenOrder({manualKotPrint:true,printWindow});
+        const result=await saveOpenOrder({manualKotPrint:true});
         if(!result?.success)return;
         return;
     }
     if(!currentOpenOrderId)return alert("Add items to the bill or open a saved order before printing its KOT.");
-        await printBillingKOTForOrder(currentOpenOrderId,printWindow);
+        await printBillingKOTForOrder(currentOpenOrderId);
     }finally{
-        if(printWindow&&!printWindow.closed)printWindow.close();
         if(button)button.disabled=false;
     }
 }
@@ -5672,6 +5690,41 @@ function selectTableViewTable(tableNumber) {
     renderTableViewOrderPanel(selectedTableViewNumber);
 }
 
+function adjustTableViewGuestCount(delta) {
+    const input = document.getElementById("tableViewGuestCount");
+    if (!input) return;
+    const minimum = Number(input.min) || 1;
+    const maximum = Number(input.max) || 100;
+    input.value = String(Math.max(minimum, Math.min(maximum, (Number(input.value) || 1) + Number(delta || 0))));
+}
+
+async function startTableViewOrder() {
+    const table = (restaurantTables || []).find(entry => String(entry.table_number) === String(selectedTableViewNumber));
+    if (!table || String(table.status || "").toLowerCase() !== "available") return showProfileToast("This table is no longer available. Refresh the table list.");
+    if (!hasPermission("new_order", "view")) return showProfileToast("You do not have permission to start an order.");
+    const guestInput = document.getElementById("tableViewGuestCount");
+    const guestCount = Math.floor(Number(guestInput?.value) || 1);
+    const maxGuests = Number(table.capacity) || 100;
+    if (guestCount < 1 || guestCount > maxGuests) return showProfileToast("Guest count must be between 1 and " + maxGuests + ".");
+    const serverName = String(document.getElementById("tableViewServerName")?.value || "SYSTEM").trim().slice(0, 160) || "SYSTEM";
+    const button = document.querySelector(".table-view-start-order-btn");
+    if (button) { button.disabled = true; button.textContent = "Opening order…"; }
+    try {
+        if (Number(table.id) > 0) {
+            await api("/tables/" + Number(table.id), {
+                method: "PUT",
+                body: JSON.stringify({ tableNumber: String(table.table_number), capacity: Number(table.capacity) || 4, areaId: table.area_id || "", serverName })
+            });
+        }
+        table.server_name = serverName;
+        setBillingPaxForTable(table.table_number, guestCount);
+        await selectBillingTable(table.table_number, "Available");
+    } catch (error) {
+        if (button) { button.disabled = false; button.textContent = "＋ Start order"; }
+        showProfileToast(error.message || "Could not open this table.");
+    }
+}
+
 function setTableViewFilter(filter) {
     const allowed = ["all", "available", "occupied", "reserved"];
     tableViewStatusFilter = allowed.includes(String(filter).toLowerCase()) ? String(filter).toLowerCase() : "all";
@@ -5821,6 +5874,24 @@ async function renderTableViewOrderPanel(tableNumber = selectedTableViewNumber) 
         const occupiedMessage = tableViewOrdersLoadError
             ? "The latest order list could not be refreshed. Refresh this table to try again."
             : "This table is marked occupied, but there is no active order to show.";
+        if (canStart) {
+            let users = [];
+            try {
+                const response = await api("/access/users");
+                users = Array.isArray(response) ? response : Array.isArray(response?.users) ? response.users : [];
+            } catch (_) {}
+            if (requestToken !== tableViewOrderRequestToken) return;
+            const currentServer = String(table.server_name || "SYSTEM").trim() || "SYSTEM";
+            const serverNames = [...new Set(["SYSTEM", ...users.filter(user => (user.active === undefined || user.active === true || Number(user.active) === 1) && user.is_blocked !== true && Number(user.is_blocked || 0) !== 1)
+                .map(user => String(user.display_name || user.username || "").trim())
+                .filter(name => name && name.toLocaleLowerCase() !== "system"), currentServer])];
+            const serverOptions = serverNames.map(name => "<option value=\"" + esc(name) + "\"" + (name === currentServer ? " selected" : "") + ">" + esc(name) + "</option>").join("");
+            const paxMax = Math.max(1, Math.min(100, Number(table.capacity) || 100));
+            panel.innerHTML = "<div class=\"table-view-order-heading\"><div><span class=\"eyebrow\">TABLE</span><h3>" + esc(table.table_number) + "</h3><p>Guest details</p></div><span class=\"table-view-state available\">Available</span></div>" +
+                "<div class=\"table-view-vacant-form\"><label for=\"tableViewGuestCount\">Guest count</label><div class=\"table-view-guest-stepper\"><button type=\"button\" onclick=\"adjustTableViewGuestCount(-1)\" aria-label=\"Decrease guest count\">−</button><input id=\"tableViewGuestCount\" type=\"number\" min=\"1\" max=\"" + paxMax + "\" value=\"1\" inputmode=\"numeric\" aria-label=\"Guest count\"><button type=\"button\" onclick=\"adjustTableViewGuestCount(1)\" aria-label=\"Increase guest count\">＋</button></div>" +
+                "<label for=\"tableViewServerName\">Server name</label><select id=\"tableViewServerName\">" + serverOptions + "</select><button type=\"button\" class=\"table-view-start-btn table-view-start-order-btn\" onclick=\"startTableViewOrder()\">＋ Start order</button></div>";
+            return;
+        }
         panel.innerHTML = `<div class="table-view-order-heading"><div><span class="eyebrow">TABLE</span><h3>${esc(table.table_number)}</h3><p>${esc(table.capacity || 0)} seats</p></div><span class="table-view-state ${tableStatus}">${esc(table.status || "Available")}</span></div><div class="table-view-empty table-view-empty-inline"><span aria-hidden="true">${occupiedWithoutAccess ? "🔒" : "🧾"}</span><strong>${occupiedWithoutAccess ? "Order details are restricted" : tableStatus === "occupied" ? "No active order found" : "No open order"}</strong><p>${occupiedWithoutAccess ? "You need order viewing access to see this table’s order." : tableStatus === "occupied" ? occupiedMessage : "Start a dine-in order for this table when your guests are ready."}</p>${canStart ? `<button type="button" class="table-view-start-btn" onclick="selectBillingTable(${JSON.stringify(String(table.table_number)).replace(/"/g, "&quot;")},'Available')">＋ Start order</button>` : tableStatus === "occupied" && hasPermission("orders", "view") ? `<button type="button" class="table-view-start-btn table-view-refresh-order-btn" onclick="refreshTableViewOrderData()">↻ Refresh order</button>` : ""}</div>`;
         return;
     }
@@ -8997,8 +9068,42 @@ function normalizeBillingAdjustments(items) {
         kind: item.kind || item.type || "discount",
         calculation: item.calculation || (item.value_type === "percent" ? "percent" : "fixed"),
         application_level: String(item.application_level || item.applicationLevel || "order").toLowerCase() === "item" ? "item" : "order",
+        reason_required: item.reason_required === undefined ? item.reasonRequired !== false : Boolean(item.reason_required),
         applies_to: String(item.applies_to || "all").toLowerCase().replace(/[\s-]+/g, "_")
     }));
+}
+
+function renderBillingDiscountReasonOptions(existingReason = "") {
+    const select = document.getElementById("billingDiscountReason");
+    if (!select) return;
+    const selected = String(existingReason || select.value || "").trim();
+    const reasons = normalizeDiscountReasons(appSettings.discountReasons ?? DEFAULT_DISCOUNT_REASONS);
+    if (selected && !reasons.includes(selected)) reasons.unshift(selected);
+    select.innerHTML = "<option value=\"\">Select a discount reason</option>" + reasons.map(reason =>
+        "<option value=\"" + esc(reason) + "\">" + esc(reason) + "</option>"
+    ).join("");
+    if ([...select.options].some(option => option.value === selected)) select.value = selected;
+}
+
+function validateBillingDiscountReason(breakdown = getBillingBreakdown()) {
+    if (Number(breakdown?.discount || 0) <= 0) return true;
+    const reason = String(breakdown?.discountReason || "").trim();
+    const savedReason = String(currentOpenOrderData?.order?.discount_adjustment_name || "").trim();
+    const savedDiscount = Number(currentOpenOrderData?.order?.discount || 0);
+    const unchangedExistingReason = reason && reason === savedReason && Math.abs(Number(breakdown.discount || 0) - savedDiscount) < 0.01;
+    const allowed = normalizeDiscountReasons(appSettings.discountReasons ?? DEFAULT_DISCOUNT_REASONS);
+    if (!reason) {
+        if(breakdown?.discountReasonRequired===false)return true;
+        showProfileToast("Choose a discount reason before saving this bill.");
+        document.getElementById("billingDiscountReason")?.focus();
+        return false;
+    }
+    if (!allowed.includes(reason) && !unchangedExistingReason) {
+        showProfileToast("Choose an active discount reason from Settings.");
+        document.getElementById("billingDiscountReason")?.focus();
+        return false;
+    }
+    return true;
 }
 
 function renderBillingAdjustmentSelectors() {
@@ -9039,6 +9144,7 @@ function renderBillingAdjustmentSelectors() {
             ).join("");
         if ([...charge.options].some(o => o.value === selected)) charge.value = selected;
     }
+    renderBillingDiscountReasonOptions();
     updateBill();
     if (cart.length) updateCart();
 }
@@ -9075,8 +9181,10 @@ function closeBillingAdjustmentsDialog(){document.getElementById("billingAdjustm
 function clearBillingAdjustmentsDialog(){
     const discount=document.getElementById("billingDiscountSelect");
     const charge=document.getElementById("billingChargeSelect");
+    const discountReason=document.getElementById("billingDiscountReason");
     if(discount)discount.value="";
     if(charge)charge.value="";
+    if(discountReason)discountReason.value="";
     const discountOverride=document.getElementById("billingDiscountOverride");
     const chargeOverride=document.getElementById("billingChargeOverride");
     if(discountOverride)discountOverride.value="";
@@ -9104,7 +9212,9 @@ function updateBillingAdjustmentSummary(){
         ? (unavailableReason?`Unavailable: ${selectedDeal.name}`:eligibility?.eligible?`Discount: ${selectedDeal.name}`:`Deal criteria pending: ${selectedDeal.name}`)
         : discount?`Discount: ${discount.name}`:"";
     const itemDiscountCount=cart.filter(item=>getCartItemDiscountAmount(item)>0).length;
-    const summary=[dealSummary,itemDiscountCount?`Item discounts: ${itemDiscountCount}`:"",chargeOverride!==""?`Manual charge: ${money(Number(chargeOverride)||0)}`:charge?`Charge: ${charge.name}`:""].filter(Boolean).join(" · ")||"No adjustments selected";
+    const currentBreakdown=getBillingBreakdown();
+    const reasonSummary=Number(currentBreakdown.discount||0)>0&&currentBreakdown.discountReason?`Reason: ${currentBreakdown.discountReason}`:"";
+    const summary=[dealSummary,reasonSummary,itemDiscountCount?`Item discounts: ${itemDiscountCount}`:"",chargeOverride!==""?`Manual charge: ${money(Number(chargeOverride)||0)}`:charge?`Charge: ${charge.name}`:""].filter(Boolean).join(" · ")||"No adjustments selected";
     setText("billingAdjustmentsSummary",summary);
     const ruleText=rule=>rule?`${rule.name} · ${rule.calculation==="percent"||rule.valueType==="percentage"?`${Number(rule.value||0)}%`:money(rule.value)}`:"";
     const help=document.getElementById("billingDiscountRuleHelp");
@@ -9124,8 +9234,7 @@ function updateBillingAdjustmentSummary(){
         applyButton.title=blocked?helpText:"";
         applyButton.textContent=blocked?"Add required items first":"Apply";
     }
-    const breakdown=getBillingBreakdown();
-    setText("billingAdjustmentDialogTotal",`Order total: ${money(breakdown.total)}`);
+    setText("billingAdjustmentDialogTotal",`Order total: ${money(currentBreakdown.total)}`);
 }
 
 
@@ -9172,6 +9281,7 @@ async function editOpenOrder(orderId) {
         const cs=document.getElementById("billingChargeSelect");
         if(ds) ds.value=data.order.marketing_deal_id ? `marketing:${data.order.marketing_deal_id}` : data.order.discount_adjustment_id ? String(data.order.discount_adjustment_id) : "";
         if(cs) cs.value=data.order.charge_adjustment_id ? String(data.order.charge_adjustment_id) : "";
+        renderBillingDiscountReasonOptions(data.order.discount_adjustment_name || "");
         setBillingOverrideFieldsFromOrder(data.order);
         const n=document.getElementById("billingCustomerNameQuick"); if(n)n.value=data.order.customer_name||"";
         const p=document.getElementById("billingCustomerPhoneQuick"); if(p)p.value=data.order.customer_phone||"";
@@ -9195,6 +9305,7 @@ function openBillingAdjustmentModal(id=null) {
     document.getElementById("billingAdjustmentLevel").value=item?.application_level||"order";
     document.getElementById("billingAdjustmentCalculation").value=item?.calculation||"percent";
     document.getElementById("billingAdjustmentValue").value=item?.value??"";
+    document.getElementById("billingAdjustmentReasonRequired").checked=item?.reason_required!==false;
     document.getElementById("billingAdjustmentModalTitle").textContent = item ? "Edit Discount / Charge" : "Create Discount / Charge";
     renderBillingAdjustmentAppliesOptions(item?.applies_to||"all");
     document.getElementById("billingAdjustmentDescription").value=item?.description||"";
@@ -9206,8 +9317,10 @@ function syncBillingAdjustmentLevelControl(){
     const kind=document.getElementById("billingAdjustmentKind")?.value||"discount";
     const field=document.getElementById("billingAdjustmentLevelField");
     const level=document.getElementById("billingAdjustmentLevel");
+    const reasonField=document.getElementById("billingAdjustmentReasonRequiredField");
     if(field)field.hidden=kind!=="discount";
     if(level)level.disabled=kind!=="discount";
+    if(reasonField)reasonField.hidden=kind!=="discount";
 }
 
 function closeBillingAdjustmentModal(){document.getElementById("billingAdjustmentModal")?.style.setProperty("display","none");}
@@ -9229,6 +9342,7 @@ async function saveBillingAdjustment(){
         valueType:document.getElementById("billingAdjustmentCalculation")?.value==="percent"?"percent":"amount",
         value:Number(document.getElementById("billingAdjustmentValue")?.value||0),
         appliesTo:document.getElementById("billingAdjustmentApplies")?.value||"all",
+        reasonRequired:document.getElementById("billingAdjustmentKind")?.value==="discount"&&document.getElementById("billingAdjustmentReasonRequired")?.checked===true,
         description:document.getElementById("billingAdjustmentDescription")?.value.trim()||""
     };
     if(!payload.name||!Number.isFinite(payload.value)||payload.value<0)return alert("Enter a valid name and amount.");
@@ -9943,6 +10057,7 @@ async function loadSettings() {
     setSettingValue("settingInvoicePrefix", appSettings.invoicePrefix); setSettingValue("settingInvoiceSequenceStart", appSettings.invoiceSequenceStart || 1); setSettingValue("settingInvoiceNumberPadding", appSettings.invoiceNumberPadding || 6);
     setSettingValue("settingNonChargeableReasons", normalizeNonChargeableReasons(appSettings.nonChargeableReasons || DEFAULT_NON_CHARGEABLE_REASONS).join("\n"));
     setSettingValue("settingCancellationReasons", normalizeCancellationReasons(appSettings.cancellationReasons || DEFAULT_CANCELLATION_REASONS).join("\n"));
+    setSettingValue("settingDiscountReasons", normalizeDiscountReasons(appSettings.discountReasons ?? DEFAULT_DISCOUNT_REASONS).join("\n"));
     setSettingValue("settingAllowZeroAmount", appSettings.allowZeroAmount);
     setSettingValue("settingTotalRoundingMode", ["none", "nearest", "up", "down"].includes(appSettings.totalRoundingMode) ? appSettings.totalRoundingMode : appSettings.roundTotals ? "nearest" : "none");
     setSettingValue("settingLogoUrl", appSettings.logoUrl); setSettingValue("settingUpiId", appSettings.upiId); setSettingValue("settingReceiptFont", appSettings.receiptFont);
@@ -10068,6 +10183,7 @@ async function saveSettings() {
         invoiceNumberPadding: Math.max(1, Math.min(12, Math.floor(Number(readSettingValue("settingInvoiceNumberPadding")) || 6))),
         nonChargeableReasons: normalizeNonChargeableReasons(String(readSettingValue("settingNonChargeableReasons") || "").split(/\r?\n/)),
         cancellationReasons: normalizeCancellationReasons(String(readSettingValue("settingCancellationReasons") || "").split(/\r?\n/)),
+        discountReasons: normalizeDiscountReasons(String(readSettingValue("settingDiscountReasons") || "").split(/\r?\n/)),
         allowZeroAmount: readSettingValue("settingAllowZeroAmount"),
         totalRoundingMode: readSettingValue("settingTotalRoundingMode") || "none",
         roundTotals: (readSettingValue("settingTotalRoundingMode") || "none") !== "none",

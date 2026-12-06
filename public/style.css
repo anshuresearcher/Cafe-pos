@@ -1404,6 +1404,11 @@ button { font-family: inherit; }
 .billing-form-grid .full{grid-column:1/-1}
 .billing-form-grid input,.billing-form-grid select,.billing-form-grid textarea{width:100%;padding:10px;border:1px solid #dce2e8;border-radius:9px;background:#fff}
 .billing-form-grid label{display:block;font-size:11px;font-weight:700;color:#606770;margin-bottom:5px}
+.billing-adjustment-reason-required-label{display:flex!important;align-items:center;gap:12px;padding:12px 14px;border:1px solid #e1e7e4;border-radius:12px;background:#f7faf8;color:#183b32!important;cursor:pointer}
+.billing-adjustment-reason-required-label input[type=checkbox]{flex:0 0 18px;width:18px;height:18px;margin:0;padding:0;accent-color:#21604f}
+.billing-adjustment-reason-required-label span{display:grid;gap:3px}
+.billing-adjustment-reason-required-label strong{font-size:13px;color:#183b32}
+.billing-adjustment-reason-required-label small{font-size:11px;font-weight:500;color:#6b7772}
 @media(max-width:1200px){
   .billing-workspace{grid-template-columns:165px minmax(0,1fr) 350px}
   .billing-top-actions .billing-search-wrap{width:240px}
@@ -1798,6 +1803,27 @@ body{
 }
 .profile-panel-logout:hover{background:#f5f7fa;}
 
+#switchUserModal{align-items:center;justify-content:center;padding:16px}
+.switch-user-dialog{width:min(460px,calc(100vw - 30px));max-height:min(82vh,620px);overflow:auto;padding:22px;text-align:left}
+.switch-user-dialog .modal-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:15px}
+.switch-user-dialog .modal-heading h2{margin:4px 0 0;color:var(--pos-text,#1e2329);font-size:22px}
+.switch-user-business{display:flex;flex-direction:column;gap:4px;padding:12px 14px;border:1px solid #e4e8ed;border-radius:11px;background:#f6f8f7}
+.switch-user-business small,.switch-user-help{color:var(--pos-muted,#7a838e);font-size:12px}
+.switch-user-business strong{color:var(--pos-text,#1e2329);font-size:14px}
+.switch-user-help{margin:14px 0 10px;line-height:1.45}
+.switch-user-help strong{color:var(--pos-text,#1e2329)}
+.switch-user-list{display:grid;gap:8px;max-height:300px;overflow:auto}
+.switch-user-option{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;padding:12px;border:1px solid #e2e6eb;border-radius:10px;background:#fff;text-align:left;cursor:pointer}
+.switch-user-option:hover,.switch-user-option:focus-visible{border-color:var(--pos-accent,#1f6feb);background:#f7f9fc;outline:none}
+.switch-user-option-copy{display:flex;flex-direction:column;gap:3px;min-width:0}
+.switch-user-option-copy strong{color:var(--pos-text,#1e2329);font-size:13px}
+.switch-user-option-copy small{color:var(--pos-muted,#7a838e);font-size:11px}
+.switch-user-blocked{padding:4px 7px;border-radius:999px;background:#fff1f0;color:#b42318;font-size:10px;font-weight:700}
+.switch-user-empty{margin:0;padding:18px 12px;border:1px dashed #d9dee5;border-radius:10px;color:var(--pos-muted,#7a838e);font-size:12px;text-align:center}
+.switch-user-actions{display:flex;justify-content:flex-end;gap:9px;margin-top:14px}
+.switch-user-actions button{min-height:40px;padding:9px 14px;border-radius:9px}
+.switch-user-error{margin:12px 0 0;padding:10px 12px;border-radius:9px;background:#fff1f0;color:#b42318;font-size:12px;line-height:1.45}
+
 @media(max-width:650px){
   .profile-panel{position:fixed;top:auto;bottom:0;left:0;right:0;width:100%;border-radius:16px 16px 0 0;}
 }
@@ -1864,6 +1890,7 @@ body{
 .billing-brand-row h2{font-size:22px;letter-spacing:-.04em;text-transform:none}.billing-brand-label{display:none;text-transform:none}
 .billing-menu-toggle{display:none;border:0;background:transparent;color:#111827;font-size:22px;line-height:1;cursor:pointer;padding:8px}
 .billing-flow-nav{display:none;align-items:center;justify-content:center;gap:34px}
+.billing-flow-nav{position:relative;width:100%;box-sizing:border-box;padding-right:58px}
 .billing-flow-link{height:56px;padding:0 4px;border:0;border-bottom:3px solid transparent;background:transparent;color:#50545a;font-size:12px;font-weight:700;letter-spacing:.02em;white-space:nowrap;cursor:pointer}
 .billing-flow-link:nth-child(2){border-bottom-color:#111827;color:#111827}
 .app-module-nav{display:flex;align-items:center;gap:10px;flex:1;min-width:0;overflow-x:auto;overflow-y:hidden}
@@ -2195,6 +2222,28 @@ body:has(#table-view.active-page) .billing-table-view-page .billing-table-card.r
 .table-view-order-loading{display:flex;flex:1;align-items:center;justify-content:center;gap:10px;color:#74818a;font-size:12px}
 @media(max-width:760px){.billing-table-view-page .billing-tables-area.table-view-workspace{grid-template-columns:1fr;height:auto;min-height:0;overflow:visible}.table-view-list-panel{min-height:300px}.billing-table-view-page .table-view-list-panel .billing-tables-grid{grid-template-columns:repeat(auto-fill,minmax(115px,1fr));max-height:42vh}.table-view-order-panel{min-height:430px}.table-view-order-actions{position:sticky;bottom:0}}
 @media(max-width:420px){.billing-table-view-page .table-view-list-panel .billing-tables-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.table-view-order-heading{padding:13px}.table-view-order-items{padding:10px}.table-view-order-totals{margin:0 10px 10px}.table-view-order-actions{gap:6px;padding:10px}.table-view-order-actions .order-detail-preview-btn,.table-view-order-actions .order-detail-print-btn,.table-view-order-actions .order-detail-checkout-btn{min-height:42px;padding:7px 4px;font-size:10px}}
+.table-view-vacant-form{display:grid;gap:9px;padding:16px;border:1px solid #e7ebe9;border-radius:14px;background:linear-gradient(180deg,#fff 0%,#fbfcfb 100%);box-shadow:0 8px 22px rgba(23,43,35,.06)}
+.table-view-vacant-form>label{margin-top:3px;color:#56635f;font-size:12px;font-weight:700}
+.table-view-guest-stepper{display:grid;grid-template-columns:44px 1fr 44px;min-height:46px;overflow:hidden;border:1px solid #dfe5e2;border-radius:12px;background:#fff}
+.table-view-guest-stepper button{border:0;background:#f4f7f5;color:#34443e;font-size:21px;cursor:pointer}
+.table-view-guest-stepper button:hover{background:#e9f2ed}
+.table-view-guest-stepper input{width:100%;border:0!important;border-radius:0!important;text-align:center;font-size:15px;font-weight:700;box-shadow:none!important}
+.table-view-vacant-form select{width:100%;min-height:46px;padding:0 12px;border:1px solid #dfe5e2;border-radius:12px;background:#fff;color:#26342e;font-size:13px}
+.table-view-start-order-btn{width:100%;min-height:46px;margin-top:7px;border-radius:12px;background:#205e4d}
+.table-view-start-order-btn:hover{background:#174b3d}
+.billing-discount-reason-card{grid-column:1/-1;border-color:#e4e9e6;background:#f8faf9}
+.billing-discount-reason-card[hidden]{display:none}
+.billing-discount-reason-card select{width:100%;min-height:44px;padding:0 12px;border:1px solid #dce3df;border-radius:10px;background:#fff;color:#24312b}
+.billing-adjustment-dialog-grid:has(#billingDiscountReasonWrap:not([hidden])){grid-template-columns:1fr 1fr}
+.switch-user-dialog{border:1px solid rgba(255,255,255,.72);border-radius:20px;box-shadow:0 24px 72px rgba(18,31,45,.28)}
+.switch-user-dialog .modal-heading h2{letter-spacing:-.025em}
+.switch-user-business{border-color:#dcebe3;background:linear-gradient(135deg,#f5faf7,#eef5f1)}
+.switch-user-option{transition:border-color .16s ease,background .16s ease,transform .16s ease,box-shadow .16s ease}
+.switch-user-option:hover{transform:translateY(-1px);box-shadow:0 5px 14px rgba(24,54,42,.08)}
+.switch-user-dialog #switchUserPasswordStep .form-group{margin:14px 0 4px}
+.switch-user-dialog #switchUserPassword{min-height:46px;border-radius:11px}
+.switch-user-dialog .switch-user-actions .big-btn{background:#205e4d}
+.switch-user-dialog .switch-user-actions .big-btn:hover{background:#174b3d}
 /* POS checkout, business info, channel preferences and Marketing */
 .login-business-welcome{display:flex;align-items:center;gap:7px;margin:14px 0 2px;padding:11px 14px;border:1px solid #dedede;border-radius:12px;background:#f6f6f6;color:#555;font-size:13px}.login-business-welcome[hidden]{display:none}.login-business-welcome strong{color:#111;font-weight:700}
 .pos-sale-channel{display:flex;flex-direction:column;gap:3px;min-width:142px;color:#666;font-size:11px;font-weight:700;text-align:left}.pos-sale-channel select{min-height:42px;padding:8px 30px 8px 11px;border:1px solid #d8d8d8;border-radius:10px;background:#fff;color:#171717;font:inherit;font-size:13px}
@@ -3110,8 +3159,7 @@ body.desktop-mode:has(#table-view.active-page) .main>.billing-table-view-page.ac
 @media(max-width:650px){.marketing-push-heading{align-items:flex-start;flex-direction:column}}
 
 
-/* Orders has a wider workspace; keep the global profile shortcut out of this screen. */
-body:has(#orders.active-page) .profile-widget{display:none!important}
+/* Orders keeps a wide workspace with its shared account menu in the top bar. */
 body:has(#orders.active-page) .orders-page{width:min(1900px,100%);margin:0 auto;max-width:none}
 .orders-detail-panel .table-container{overflow-x:hidden}
 .orders-detail-panel table{width:100%;table-layout:fixed}
@@ -3531,11 +3579,6 @@ body:has(#orders.active-page) .orders-page{width:min(1900px,100%);margin:0 auto;
 @media(max-width:600px){#billModal.bill-preview-receipt:not(.bill-preview-sidecar){padding:8px}#billModal.bill-preview-receipt .bill-modal{width:calc(100vw - 16px);max-height:calc(100dvh - 16px);padding:0 18px 18px}#billModal.bill-preview-receipt .bill-preview-toolbar{margin:0 -18px 14px;padding-inline:14px}}
 @media print{#billModal.bill-preview-receipt{position:static!important;display:block!important;width:80mm!important;height:auto!important;padding:0!important;background:#fff!important}#billModal.bill-preview-receipt .bill-modal{width:80mm!important;max-width:none!important;max-height:none!important;margin:0!important;padding:4mm!important;overflow:visible!important;border:0!important;border-radius:0!important;box-shadow:none!important}#billModal.bill-preview-receipt .bill-preview-toolbar{display:none!important}}
 
-/* Keep profile initials off the Orders workspace. */
-body:has(#orders.active-page) .header .profile-widget,
-body:has(#orders.active-page) #profileAvatarBtn,
-body:has(#orders.active-page) #profilePanel{display:none!important}
-
 /* Keep order bill item rows visible in the side-panel preview. */
 #billModal.bill-preview-sidecar .bill-items{display:block!important;flex:0 0 auto!important;width:calc(100% - 44px)!important;min-width:0;margin:16px 22px 0!important;padding:0!important;overflow:visible!important}
 #billModal.bill-preview-sidecar .bill-items table{display:table!important;width:100%!important;min-width:0!important;table-layout:fixed!important;border-collapse:collapse!important}
@@ -3819,6 +3862,20 @@ body:has(#new-order.active-page) .main>.header .new-order-btn{display:none!impor
 body:has(#new-order.active-page) .main>.header .header-actions{position:static!important;display:flex;flex-wrap:nowrap;gap:0;width:40px;height:40px;margin:0;padding:0}
 body:has(#new-order.active-page) .main>.header .profile-widget{display:flex}
 body.desktop-mode:has(#new-order.active-page) .main>.header{top:46px}
+
+/* Reuse the account menu on Orders and Table View; keep one profile button. */
+body:has(#orders.active-page) .main>.header,
+body:has(#table-view.active-page) .main>.header{position:fixed;top:8px;right:14px;z-index:1201;display:flex!important;align-items:flex-start;justify-content:flex-end;width:40px;height:40px;margin:0;padding:0;overflow:visible}
+body:has(#orders.active-page) .main>.header .header-business-info,
+body:has(#orders.active-page) .main>.header .new-order-btn,
+body:has(#table-view.active-page) .main>.header .header-business-info,
+body:has(#table-view.active-page) .main>.header .new-order-btn{display:none!important}
+body:has(#orders.active-page) .main>.header .header-actions,
+body:has(#table-view.active-page) .main>.header .header-actions{position:static!important;display:flex;flex-wrap:nowrap;gap:0;width:40px;height:40px;margin:0;padding:0}
+body:has(#orders.active-page) .main>.header .profile-widget,
+body:has(#table-view.active-page) .main>.header .profile-widget{display:flex}
+body.desktop-mode:has(#orders.active-page) .main>.header,
+body.desktop-mode:has(#table-view.active-page) .main>.header{top:46px}
 
 /* Billing search and menu display controls. */
 .billing-menu-view-switcher{display:flex;flex:0 0 auto;align-items:center;gap:3px;padding:3px;border:1px solid #e1e6ec;border-radius:10px;background:#f8fafc}

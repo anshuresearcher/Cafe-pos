@@ -1778,6 +1778,11 @@
                 <p id="cancellationReasonsHelp" class="access-muted reason-settings-description">Add one reason per line. Staff choose one of these reasons whenever an order is cancelled.</p>
                 <div class="form-group reason-settings-field"><label for="settingCancellationReasons">Available reasons</label><textarea id="settingCancellationReasons" class="reason-settings-input" aria-describedby="cancellationReasonsHelp" rows="6" maxlength="3600" placeholder="Customer request&#10;Duplicate order&#10;Item unavailable&#10;Other"></textarea><small class="reason-settings-hint">One reason per line · These options appear when cancelling an order or item.</small></div>
             </div>
+            <div class="settings-card reason-settings-card discount-reasons-card" data-settings-feature="discount-reasons" hidden>
+                <div class="reason-settings-heading"><span class="reason-settings-icon" aria-hidden="true">％</span><div><span class="reason-settings-kicker">BILLING CONTROLS</span><h3>Discount Reasons</h3></div></div>
+                <p id="discountReasonsHelp" class="access-muted reason-settings-description">Manage the reasons staff can choose when a discount rule requires one.</p>
+                <div class="form-group reason-settings-field"><label for="settingDiscountReasons">Available reasons</label><textarea id="settingDiscountReasons" class="reason-settings-input" aria-describedby="discountReasonsHelp" rows="6" maxlength="3600" placeholder="Promotion&#10;Loyalty reward&#10;Service recovery&#10;Staff discount&#10;Other"></textarea><small class="reason-settings-hint">One reason per line · Saved with the discount on the order.</small></div>
+            </div>
             <div class="settings-card" data-settings-feature="billing-rules" hidden>
                 <h3>🧮 Billing Rules</h3>
                 <div class="form-group"><label>Default Payment</label><select id="settingDefaultPayment"></select></div>
@@ -3331,6 +3336,7 @@ Visit Again 😊</p>
             <div class="form-group"><label>Calculation</label><select id="billingAdjustmentCalculation"><option value="percent">Percentage (%)</option><option value="fixed">Fixed Amount</option></select></div>
             <div class="form-group"><label>Value</label><input id="billingAdjustmentValue" type="number" min="0" step="0.01" placeholder="0"></div>
             <div class="form-group"><label>Applies To</label><select id="billingAdjustmentApplies"><option value="all">All Channels</option></select></div>
+            <div class="form-group full billing-adjustment-reason-required-field" id="billingAdjustmentReasonRequiredField"><label class="billing-adjustment-reason-required-label"><input id="billingAdjustmentReasonRequired" type="checkbox" checked><span><strong>Reason required</strong><small>Staff must choose a discount reason before saving an order with this discount.</small></span></label></div>
             <div class="form-group full"><label>Description</label><textarea id="billingAdjustmentDescription" rows="3" placeholder="Describe when this rule should be used"></textarea></div>
         </div>
         <div class="modal-actions">
@@ -3388,6 +3394,7 @@ Visit Again 😊</p>
             <button class="close-btn" type="button" onclick="closeBillingAdjustmentsDialog()" aria-label="Close">✕</button>
         </div>
         <div class="billing-adjustment-dialog-grid">
+            <div id="billingDiscountReasonWrap" class="billing-adjustment-dialog-card billing-discount-reason-card" hidden><div class="billing-adjustment-dialog-heading"><span>✎</span><div><strong>Discount reason</strong><small id="billingDiscountReasonHint">Required for this discount</small></div></div><label for="billingDiscountReason">Choose a reason</label><select id="billingDiscountReason" onchange="updateBillingAdjustmentSummary()"><option value="">Select a discount reason</option></select></div>
             <div class="billing-adjustment-dialog-card"><div class="billing-adjustment-dialog-heading"><span>−</span><div><strong>Order discount</strong><small>Reduce the full bill total</small></div></div><label for="billingDiscountSelect">Choose an order-level discount</label><select id="billingDiscountSelect" onchange="onBillingDiscountRuleChanged()"><option value="">No discount</option></select><div id="billingDiscountOverrideWrap" class="form-group" hidden><label for="billingDiscountOverride">Override discount amount (₹)</label><input id="billingDiscountOverride" type="number" min="0" step="0.01" inputmode="decimal" placeholder="Optional · replaces the selected discount" oninput="updateCart();updateBillingAdjustmentSummary()"><small>Fixed amount for this order. Requires the Override Discount permission.</small></div><small id="billingDiscountRuleHelp" class="billing-adjustment-rule-help" role="status" aria-live="polite">No discount selected.</small></div>
             <div class="billing-adjustment-dialog-card"><div class="billing-adjustment-dialog-heading charge"><span>＋</span><div><strong>Charge</strong><small>Add a service charge</small></div></div><label for="billingChargeSelect">Choose a charge</label><select id="billingChargeSelect" onchange="onBillingChargeRuleChanged()"><option value="">No charge</option></select><div id="billingChargeOverrideWrap" class="form-group" hidden><label for="billingChargeOverride">Override charge amount (₹)</label><input id="billingChargeOverride" type="number" min="0" step="0.01" inputmode="decimal" placeholder="Optional · replaces the selected charge" oninput="updateCart();updateBillingAdjustmentSummary()"><small>Fixed amount for this order. Requires the Override Charge permission.</small></div><small id="billingChargeRuleHelp" class="billing-adjustment-rule-help">No charge selected.</small></div>
         </div>
@@ -3404,7 +3411,7 @@ Visit Again 😊</p>
             <div><span>Business type</span><strong id="aboutBusinessType">—</strong></div>
             <div><span>Device</span><strong id="aboutDevice">—</strong></div>
         </div>
-        <div class="business-about-footer"><span>POS version</span><strong>Slash · 1.0.0.0</strong></div>
+        <div class="business-about-footer"><span>POS version</span><strong>Slash · 1.0.0.2</strong></div>
         <button type="button" class="big-btn" onclick="closeBusinessAbout()">Close</button>
     </div>
 </div>
