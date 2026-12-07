@@ -2132,6 +2132,33 @@ async function changeCartQuantity(index, amount) {
     updateCart();
 }
 
+async function ensureSavedItemCancellationReasons(orderData) {
+    const savedItems = Array.isArray(orderData?.items) ? orderData.items : [];
+    for (const savedItem of savedItems) {
+        const orderItemId = Number(savedItem.id ?? savedItem.orderItemId ?? savedItem.order_item_id);
+        const savedQuantity = Math.max(0, Number(savedItem.quantity) || 0);
+        if (!Number.isSafeInteger(orderItemId) || orderItemId <= 0 || savedQuantity <= 0) continue;
+
+        const editedItem = cart.find(item => Number(item.orderItemId) === orderItemId);
+        const editedQuantity = Math.max(0, Number(editedItem?.quantity) || 0);
+        const removedQuantity = Math.max(0, savedQuantity - editedQuantity);
+        if (!removedQuantity) continue;
+
+        let recordedQuantity = cartItemCancellationReasons
+            .filter(entry => Number(entry.orderItemId ?? entry.order_item_id) === orderItemId)
+            .reduce((sum, entry) => sum + Math.max(0, Number(entry.quantity) || 1), 0);
+        while (recordedQuantity < removedQuantity) {
+            const reason = await requestItemCancellationReason({
+                name: savedItem.item_name || savedItem.itemName || editedItem?.name || "Item"
+            });
+            if (!reason) return false;
+            cartItemCancellationReasons.push({ orderItemId, reason, quantity: 1 });
+            recordedQuantity += 1;
+        }
+    }
+    return true;
+}
+
 
 function calculateSubtotal() {
     return cart.reduce((sum, item) => sum + Number(item.price) * Number(item.quantity), 0);
@@ -4066,6 +4093,7 @@ async function saveOpenOrder(options = {}) {
 
     const openOrderId = currentOpenOrderId;
     const openOrderData = currentOpenOrderData;
+    if (openOrderId && !(await ensureSavedItemCancellationReasons(openOrderData))) return { success: false };
     const orderTypeToSave = orderType;
     const orderNotes = document.getElementById("billingOrderNotes")?.value.trim() || "";
     const orderSaleChannelKey = openOrderData?.order?.sales_channel_key || currentSaleChannelKey();
