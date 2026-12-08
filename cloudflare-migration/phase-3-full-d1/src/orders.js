@@ -31,6 +31,10 @@ export function money(value) {
 }
 
 const DEFAULT_DISCOUNT_REASONS = ["Promotion", "Loyalty reward", "Service recovery", "Staff discount", "Other"];
+function isMissingDiscountReasonRequirementColumn(error) {
+  return /no such column:.*reason_required/i.test(String(error?.message || error || ""));
+}
+
 function validateDiscountReason(settings, body, totalDiscount, required = true, previousDiscount = 0, previousReason = "") {
   const amount = Math.max(0, Number(totalDiscount) || 0);
   if (amount <= 0.009) return null;
@@ -140,9 +144,18 @@ async function resolveBillingRules(env, businessId, settings, body, channelKey, 
     if (value === null || value === undefined || value === "") return { id: null, name: String(fallbackName || "").trim().slice(0, 120) || null, reasonRequired: true };
     const id = Number(value);
     if (!Number.isSafeInteger(id) || id <= 0) throw failure(400, "The selected discount or charge is invalid.");
-    const row = await env.DB.prepare(
-      "SELECT id, name, kind, applies_to, active, reason_required FROM billing_adjustments WHERE id = ? AND business_id = ? LIMIT 1"
-    ).bind(id, businessId).first();
+    let row;
+    try {
+      row = await env.DB.prepare(
+        "SELECT id, name, kind, applies_to, active, reason_required FROM billing_adjustments WHERE id = ? AND business_id = ? LIMIT 1"
+      ).bind(id, businessId).first();
+    } catch (error) {
+      if (!isMissingDiscountReasonRequirementColumn(error)) throw error;
+      row = await env.DB.prepare(
+        "SELECT id, name, kind, applies_to, active FROM billing_adjustments WHERE id = ? AND business_id = ? LIMIT 1"
+      ).bind(id, businessId).first();
+      if (row) row = { ...row, reason_required: 1 };
+    }
     if (!row || !Boolean(row.active) || String(row.kind || "").toLowerCase() !== expectedKind) throw failure(400, "The selected discount or charge is no longer active.");
     const appliesTo = String(row.applies_to || "all").toLowerCase().replace(/[\s-]+/g, "_");
     if (appliesTo !== "all" && appliesTo !== String(channelKey).toLowerCase()) throw failure(400, "The selected discount or charge is not available on this sale channel.");
@@ -169,11 +182,22 @@ async function applyItemDiscounts(env, businessId, channelKey, items, lineNets) 
   const ruleIds = [...new Set(items.map((item) => Number(item.itemDiscountRuleId) || 0).filter((id) => id > 0))];
   const rules = new Map();
   if (ruleIds.length) {
-    const result = await env.DB.prepare(
-      "SELECT id, name, kind, calculation, value, applies_to, active, application_level, reason_required " +
-      "FROM billing_adjustments WHERE business_id = ? AND id IN (" + ruleIds.map(() => "?").join(",") + ")"
-    ).bind(businessId, ...ruleIds).all();
-    for (const row of result.results || []) rules.set(Number(row.id), row);
+    let resultRows;
+    try {
+      const result = await env.DB.prepare(
+        "SELECT id, name, kind, calculation, value, applies_to, active, application_level, reason_required " +
+        "FROM billing_adjustments WHERE business_id = ? AND id IN (" + ruleIds.map(() => "?").join(",") + ")"
+      ).bind(businessId, ...ruleIds).all();
+      resultRows = result.results || [];
+    } catch (error) {
+      if (!isMissingDiscountReasonRequirementColumn(error)) throw error;
+      const result = await env.DB.prepare(
+        "SELECT id, name, kind, calculation, value, applies_to, active, application_level " +
+        "FROM billing_adjustments WHERE business_id = ? AND id IN (" + ruleIds.map(() => "?").join(",") + ")"
+      ).bind(businessId, ...ruleIds).all();
+      resultRows = (result.results || []).map((row) => ({ ...row, reason_required: 1 }));
+    }
+    for (const row of resultRows) rules.set(Number(row.id), row);
   }
   let itemDiscountTotal = 0;
   let itemDiscountReasonRequired = false;
@@ -546,15 +570,14 @@ export async function updateOpenOrder(request, env, businessId, bridgeClaims, or
     const orderStatus = String(order.status || "").trim().toLowerCase();
     if (orderStatus === "cancelled") throw failure(409, "Cancelled orders cannot be edited.");
     const isQrOrder = Boolean(order.public_tracking_token) || /^QR-/i.test(String(order.order_number || ""));
-    const isQrEditableOrder = isQrOrder && ["open", "pending", "preparing", "ready"].includes(orderStatus);
-    if (!["open", "completed"].includes(orderStatus) && !isQrEditableOrder) {
+    const isEditableActiveOrder = ["open", "pending", "preparing", "ready"].includes(orderStatus);
+    if (orderStatus !== "completed" && !isEditableActiveOrder) {
       throw failure(409, isQrOrder ? "QR orders must be accepted and marked ready before checkout." : "This D1 order cannot be edited in its current status.");
     }
     const isClosedBill = orderStatus === "completed";
-    const expectedStatusSql = isClosedBill ? "'Completed'" : isQrOrder
-      ? ({ open: "'Open'", pending: "'Pending'", preparing: "'Preparing'", ready: "'Ready'" }[orderStatus] || "'Pending'")
-      : "'Open'";
-    const expectedStatusCondition = "LOWER(COALESCE(status, '')) = LOWER(" + expectedStatusSql + ")";
+    const editableStatusCondition = isClosedBill
+      ? "LOWER(TRIM(COALESCE(status, ''))) = 'completed'"
+      : "LOWER(TRIM(COALESCE(status, ''))) IN ('open', 'pending', 'preparing', 'ready')";
     if (!Array.isArray(body.items) || body.items.length < 1 || body.items.length > 50) throw failure(400, "Add between 1 and 50 order items.");
     const oldItemsResult = await env.DB.prepare(
       "SELECT id, menu_id, variant_id, item_name, quantity, options, item_discount_amount FROM order_items WHERE business_id = ? AND order_id = ? ORDER BY id"
@@ -700,6 +723,11 @@ export async function updateOpenOrder(request, env, businessId, bridgeClaims, or
     const nextQuantities = new Map();
     for (const item of oldItems) oldQuantities.set(itemIdentity(item), (oldQuantities.get(itemIdentity(item)) || 0) + Math.max(0, Number(item.quantity) || 0));
     for (const item of items) nextQuantities.set(itemIdentity(item), (nextQuantities.get(itemIdentity(item)) || 0) + item.quantity);
+    const removedQuantities = new Map();
+    for (const [identity, oldQuantity] of oldQuantities) {
+      const removed = Math.max(0, oldQuantity - (nextQuantities.get(identity) || 0));
+      if (removed > 0) removedQuantities.set(identity, removed);
+    }
     const qrItemsAdded = isQrOrder && [...nextQuantities].some(([identity, quantity]) => quantity > (oldQuantities.get(identity) || 0));
     const activityEventSql = isClosedBill ? "'Closed bill edited'" : qrItemsAdded ? "'QR items added'" : "'Order updated'";
     const reasons = Array.isArray(body.itemCancellationReasons) ? body.itemCancellationReasons : [];
@@ -708,18 +736,28 @@ export async function updateOpenOrder(request, env, businessId, bridgeClaims, or
       .map((value) => String(value || "").trim().slice(0, 120)).filter(Boolean))].slice(0, 30);
     const reasonRows = [];
     for (const entry of reasons) {
-      const oldItem = oldItemsById.get(Number(entry?.orderItemId ?? entry?.order_item_id));
+      let oldItem = oldItemsById.get(Number(entry?.orderItemId ?? entry?.order_item_id));
+      if (!oldItem && (entry?.menuId ?? entry?.menu_id) !== undefined && (entry?.itemName ?? entry?.item_name)) {
+        const reasonIdentity = itemIdentity({
+          menu_id: entry.menuId ?? entry.menu_id,
+          variant_id: entry.variantId ?? entry.variant_id,
+          item_name: entry.itemName ?? entry.item_name,
+          options: parseJson(entry.options, []),
+        });
+        oldItem = oldItems.find((item) => itemIdentity(item) === reasonIdentity) || null;
+      }
+      if (!oldItem) continue; // A retry may carry IDs from item rows replaced by an earlier successful write.
+      const identity = itemIdentity(oldItem);
+      if (!(removedQuantities.get(identity) > 0)) continue; // Ignore stale reasons when this save removes nothing from that line.
       const reason = String(entry?.reason || "").trim().slice(0, 120);
       const quantity = Number(entry?.quantity ?? 1);
-      if (!oldItem || !reason || !allowedCancellationReasons.includes(reason) || !Number.isInteger(quantity) || quantity < 1 || quantity > 999) {
+      if (!reason || !allowedCancellationReasons.includes(reason) || !Number.isInteger(quantity) || quantity < 1 || quantity > 999) {
         throw failure(400, "Choose a valid cancellation reason for each removed item.");
       }
-      reasonRows.push({ identity: itemIdentity(oldItem), itemName: String(oldItem.item_name || "Item"), reason, quantity });
+      reasonRows.push({ identity, itemName: String(oldItem.item_name || "Item"), reason, quantity });
     }
     const cancellationEvents = [];
-    for (const [identity, oldQuantity] of oldQuantities) {
-      const removed = Math.max(0, oldQuantity - (nextQuantities.get(identity) || 0));
-      if (!removed) continue;
+    for (const [identity, removed] of removedQuantities) {
       const matching = reasonRows.filter((entry) => entry.identity === identity);
       if (matching.reduce((sum, entry) => sum + entry.quantity, 0) < removed) throw failure(400, "Choose a cancellation reason before removing or reducing a saved order item.");
       let remaining = removed;
@@ -749,13 +787,14 @@ export async function updateOpenOrder(request, env, businessId, bridgeClaims, or
     const pax = orderType === "Dine-in" ? Math.max(1, Math.min(100, Math.floor(Number(body.pax) || Number(order.pax) || 1))) : null;
     const updatedAt = new Date().toISOString().replace("T", " ").replace("Z", "")
       + String(Math.floor(Math.random() * 1000000)).padStart(6, "0");
-    // All order writes for this business pass through OrderCoordinator's serial queue.
-    // The updated_at compare was redundant here and caused valid edits to fail on a stale timestamp.
+    // Any active order may advance through these states while the POS is editing it.
+    // The status check allows that normal lifecycle; later batch statements use this
+    // update's unique updated_at value to ensure they run only after this write matched.
     const statements = [env.DB.prepare(
       "UPDATE orders SET subtotal = ?, gst = ?, total = ?, discount = ?, service_charge = ?, marketing_deal_id = ?, marketing_deal_name = ?, " +
       "discount_adjustment_id = ?, discount_adjustment_name = ?, charge_adjustment_id = ?, charge_adjustment_name = ?, " +
       "customer_id = ?, notes = ?, pax = ?, sales_channel_key = ?, sales_channel_name = ?, updated_at = ? " +
-      "WHERE id = ? AND business_id = ? AND " + expectedStatusCondition
+      "WHERE id = ? AND business_id = ? AND " + editableStatusCondition
     ).bind(subtotal, gst, total, totalDiscount, serviceCharge, billingRules.marketingDealId, billingRules.marketingDealName,
       billingRules.discountAdjustmentId, billingRules.discountAdjustmentName, billingRules.chargeAdjustmentId, billingRules.chargeAdjustmentName,
       customerId, notes, pax, channel.key, channel.label, updatedAt,
@@ -771,7 +810,7 @@ export async function updateOpenOrder(request, env, businessId, bridgeClaims, or
     for (const item of items) {
       statements.push(env.DB.prepare(
         "INSERT INTO order_items (order_id, menu_id, variant_id, item_name, price, quantity, line_total, unit, tax_rate, tax_mode, business_id, options, item_discount_rule_id, item_discount_amount, item_discount_name) " +
-        "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM orders WHERE id = ? AND business_id = ? AND " + expectedStatusCondition + " AND updated_at = ?)"
+        "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM orders WHERE id = ? AND business_id = ? AND updated_at = ?)"
       ).bind(orderId, item.menuId, item.variantId, item.name, item.price, item.quantity, money(item.price * item.quantity), item.unit,
         item.taxRate, item.taxMode, businessId, JSON.stringify(item.options), item.itemDiscountRuleId,
         Number(item.itemDiscountAmount || 0), item.itemDiscountName, orderId, businessId, updatedAt));
@@ -816,9 +855,9 @@ export async function updateOpenOrder(request, env, businessId, bridgeClaims, or
       statements.push(env.DB.prepare(
         "INSERT INTO order_activity (order_id, event_type, description, actor, business_id, actor_user_id) " +
         "SELECT ?, 'Item cancelled', ?, COALESCE(u.display_name, u.username, 'Staff'), ?, ? FROM app_users u WHERE u.id = ? AND u.business_id = ? " +
-        "AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND business_id = ? AND " + expectedStatusCondition + " AND updated_at = ?) " +
+        "AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND business_id = ? AND updated_at = ?) " +
         "UNION ALL SELECT ?, 'Item cancelled', ?, 'Staff', ?, ? WHERE NOT EXISTS (SELECT 1 FROM app_users WHERE id = ? AND business_id = ?) " +
-        "AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND business_id = ? AND " + expectedStatusCondition + " AND updated_at = ?)"
+        "AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND business_id = ? AND updated_at = ?)"
       ).bind(orderId, `${event.quantity} × ${event.itemName} removed. Reason: ${labels}.`, businessId, Number(bridgeClaims.sub), Number(bridgeClaims.sub), businessId,
         orderId, businessId, updatedAt,
         orderId, `${event.quantity} × ${event.itemName} removed. Reason: ${labels}.`, businessId, Number(bridgeClaims.sub), Number(bridgeClaims.sub), businessId,
@@ -839,20 +878,32 @@ export async function updateOpenOrder(request, env, businessId, bridgeClaims, or
     statements.push(env.DB.prepare(
       "INSERT INTO order_activity (order_id, event_type, description, actor, business_id, actor_user_id) " +
       "SELECT ?, " + activityEventSql + ", ?, COALESCE(u.display_name, u.username, 'Staff'), ?, ? FROM app_users u WHERE u.id = ? AND u.business_id = ? AND EXISTS " +
-      "(SELECT 1 FROM orders WHERE id = ? AND business_id = ? AND " + expectedStatusCondition + " AND updated_at = ?) " +
+      "(SELECT 1 FROM orders WHERE id = ? AND business_id = ? AND updated_at = ?) " +
       "UNION ALL SELECT ?, " + activityEventSql + ", ?, 'Staff', ?, ? WHERE NOT EXISTS (SELECT 1 FROM app_users WHERE id = ? AND business_id = ?) " +
-      "AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND business_id = ? AND " + expectedStatusCondition + " AND updated_at = ?)"
+      "AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND business_id = ? AND updated_at = ?)"
     ).bind(orderId, `Order details saved. New total: ${total.toFixed(2)}.`, businessId, Number(bridgeClaims.sub), Number(bridgeClaims.sub), businessId, orderId, businessId, updatedAt,
       orderId, `Order details saved. New total: ${total.toFixed(2)}.`, businessId, Number(bridgeClaims.sub), Number(bridgeClaims.sub), businessId, orderId, businessId, updatedAt));
 
     const results = await env.DB.batch(statements);
-    if (Number(results?.[0]?.meta?.changes || 0) !== 1) throw failure(409, "This order changed before it could be saved.");
+    let orderUpdateApplied = Number(results?.[0]?.meta?.changes || 0) === 1;
+    if (!orderUpdateApplied) {
+      // Confirm the unique write token before reporting a conflict; this avoids a false error if D1 result metadata omits the affected-row count.
+      const writeCheck = await env.DB.prepare("SELECT updated_at FROM orders WHERE id = ? AND business_id = ? LIMIT 1").bind(orderId, businessId).first();
+      orderUpdateApplied = String(writeCheck?.updated_at || "") === updatedAt;
+    }
+    if (!orderUpdateApplied) throw failure(409, "This order changed before it could be saved.");
     const savedOrder = await env.DB.prepare("SELECT * FROM orders WHERE id = ? AND business_id = ? LIMIT 1").bind(orderId, businessId).first();
     const savedItems = await env.DB.prepare("SELECT * FROM order_items WHERE business_id = ? AND order_id = ? ORDER BY id").bind(businessId, orderId).all();
     return { status: 200, success: true, order: savedOrder,
       items: (savedItems.results || []).map((item) => ({ ...item, options: parseJson(item.options, []) })),
       itemCancellationEvents: cancellationEventLines };
   } catch (error) {
+    if (!error?.status) console.error("D1 open-order update failed", {
+      businessId,
+      orderId,
+      name: String(error?.name || "Error").slice(0, 80),
+      message: String(error?.message || "Unknown D1 error").slice(0, 500),
+    });
     return { status: Number(error?.status) || 500, error: error?.status ? error.message : "D1 order update failed." };
   }
 }

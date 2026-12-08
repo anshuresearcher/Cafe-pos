@@ -2112,6 +2112,18 @@ function changeQuantity(index, amount) {
 
 }
 
+function makeItemCancellationReasonEntry(item, reason, orderItemId = item?.orderItemId ?? item?.id) {
+    return {
+        orderItemId: Number(orderItemId) || null,
+        reason: String(reason || "").trim(),
+        quantity: 1,
+        menuId: Number(item?.menuId ?? item?.menu_id ?? item?.id) || null,
+        variantId: Number(item?.variantId ?? item?.variant_id) || null,
+        itemName: String(item?.itemName ?? item?.item_name ?? item?.name ?? "Item"),
+        options: Array.isArray(item?.options) ? item.options : []
+    };
+}
+
 async function changeCartQuantity(index, amount) {
     const item = cart[index];
     if (!item) return;
@@ -2124,7 +2136,7 @@ async function changeCartQuantity(index, amount) {
     if (amount < 0 && Number(item.orderItemId) > 0 && Number(item.quantity) <= Number(item.savedQuantity || 0)) {
         const reason = await requestItemCancellationReason(item);
         if (!reason) return;
-        cartItemCancellationReasons.push({ orderItemId: Number(item.orderItemId), reason, quantity: 1 });
+        cartItemCancellationReasons.push(makeItemCancellationReasonEntry(item, reason));
     }
 
     item.quantity += amount;
@@ -2152,7 +2164,14 @@ async function ensureSavedItemCancellationReasons(orderData) {
                 name: savedItem.item_name || savedItem.itemName || editedItem?.name || "Item"
             });
             if (!reason) return false;
-            cartItemCancellationReasons.push({ orderItemId, reason, quantity: 1 });
+            cartItemCancellationReasons.push(makeItemCancellationReasonEntry({
+                ...editedItem,
+                ...savedItem,
+                orderItemId,
+                menuId: savedItem.menu_id ?? savedItem.menuId ?? editedItem?.id,
+                variantId: savedItem.variant_id ?? savedItem.variantId ?? editedItem?.variantId,
+                itemName: savedItem.item_name || savedItem.itemName || editedItem?.name || "Item"
+            }, reason, orderItemId));
             recordedQuantity += 1;
         }
     }
@@ -13410,36 +13429,38 @@ function showQrTableServiceRequestToast(request){
 }
 function queueQrTableServiceVoice(request){
     if(!qrServiceVoiceOperational)return;
-    if(!window.speechSynthesis||typeof SpeechSynthesisUtterance!=="function")return;
+    if(!window.speechSynthesis&&!window.cafePOSDesktop?.speakHindiAlert)return;
     const table=String(request.table_number||"").trim()||"—";
-    const cafeName=String(appSettings.restaurantName||currentUser?.business_name||"रेस्टोरेंट").trim();
-    const text=String(request.request_type||"")==="clean_table"
-        ?`${cafeName}, टेबल नंबर ${table} को कृपया साफ़ कर दें।`
-        :`${cafeName}, टेबल नंबर ${table} पर वेटर को बुलाया जा रहा है।`;
+    const clean=String(request.request_type||"")==="clean_table";
+    const text=clean
+        ?`टेबल नंबर ${table} को साफ़ कर दीजिए।`
+        :`टेबल नंबर ${table} पर वेटर को बुलाया जा रहा है।`;
     qrServiceSpeechQueue.push({text,request,generation:qrServiceSpeechGeneration});
     if(qrServiceSpeechActive)return;
     const findHindiVoice=()=>{
-        const voices=window.speechSynthesis.getVoices();
+        const voices=window.speechSynthesis?.getVoices?.()||[];
         const hindiVoices=voices.filter(voice=>/^hi(?:[-_]|$)/i.test(String(voice.lang||"")));
         const maleVoiceName=/(?:^|[\s_-])male(?:$|[\s_-])|hemant|rishi|madhur|amit|arjun|neeraj|rahul|aditya|rohit|vivek/i;
         const naturalVoiceName=/natural|neural|premium|enhanced|google/i;
         const namedMaleVoices=hindiVoices.filter(voice=>maleVoiceName.test(voice.name||""));
         const candidates=namedMaleVoices.length?namedMaleVoices:hindiVoices;
-        const voiceScore=voice=>
+        const voiceScore=voice=>(
+
             (/^hi[-_]IN$/i.test(String(voice.lang||""))?50:0)
             +(naturalVoiceName.test(`${voice.name||""} ${voice.voiceURI||""}`)?25:0)
             +(voice.localService===false?5:0)
-            +(voice.default?1:0);
+            +(voice.default?1:0)
+        );
         return candidates.slice().sort((left,right)=>voiceScore(right)-voiceScore(left))[0]||null;
     };
     const waitForHindiVoice=()=>new Promise(resolve=>{
         const existing=findHindiVoice();
         if(existing){resolve(existing);return;}
         let settled=false;
-        const finish=voice=>{if(settled)return;settled=true;clearTimeout(timer);window.speechSynthesis.removeEventListener?.("voiceschanged",onVoicesChanged);resolve(voice||null);};
+        const finish=voice=>{if(settled)return;settled=true;clearTimeout(timer);window.speechSynthesis?.removeEventListener?.("voiceschanged",onVoicesChanged);resolve(voice||null);};
         const onVoicesChanged=()=>{const voice=findHindiVoice();if(voice)finish(voice);};
-        const timer=setTimeout(()=>finish(findHindiVoice()),5000);
-        window.speechSynthesis.addEventListener?.("voiceschanged",onVoicesChanged);
+        const timer=setTimeout(()=>finish(findHindiVoice()),window.cafePOSDesktop?350:5000);
+        window.speechSynthesis?.addEventListener?.("voiceschanged",onVoicesChanged);
     });
     const speakNext=async()=>{
         const next=qrServiceSpeechQueue.shift();
@@ -13456,16 +13477,19 @@ function queueQrTableServiceVoice(request){
                 if(result?.error)console.warn("Windows Hindi table-service voice fallback failed:",result.error);
             }catch(error){console.warn("Windows Hindi table-service voice fallback failed:",error.message);}
         }
+        if(!voice){
+            // Do not let an English default voice read Hindi text as English.
+            if(!window.cafePOSDesktop){pendingQrServiceVoiceRequests.push(next.request);armQrServiceSpeechRetry();}
+            qrServiceSpeechActive=false;
+            setTimeout(speakNext,180);
+            return;
+        }
         const utterance=new SpeechSynthesisUtterance(next.text);
-        utterance.lang=voice?.lang||"hi-IN";utterance.rate=0.94;utterance.pitch=1;utterance.volume=1;
-        if(voice)utterance.voice=voice;
+        utterance.lang=voice.lang||"hi-IN";utterance.rate=0.94;utterance.pitch=1;utterance.volume=1;utterance.voice=voice;
         let finished=false;
         const finishSpeech=event=>{
             if(finished)return;finished=true;clearTimeout(watchdog);
-            if(event?.error&&generation===qrServiceSpeechGeneration){
-                pendingQrServiceVoiceRequests.push(next.request);
-                armQrServiceSpeechRetry();
-            }
+            if(event?.error&&generation===qrServiceSpeechGeneration){pendingQrServiceVoiceRequests.push(next.request);armQrServiceSpeechRetry();}
             setTimeout(speakNext,180);
         };
         utterance.onend=finishSpeech;
@@ -13475,6 +13499,7 @@ function queueQrTableServiceVoice(request){
     };
     speakNext();
 }
+
 async function pollQrTableServiceAlerts(force=false,suppliedResult=undefined){
     if(!currentUser){stopQrTableServiceAlerts();return;}
     if((document.visibilityState!=="visible"&&!window.cafePOSDesktop)||posQrServiceRequestBusy||(notificationSocketConnected&&!force))return;
@@ -13505,8 +13530,22 @@ async function pollQrTableServiceAlerts(force=false,suppliedResult=undefined){
                 const voiceAndBuzzerEnabled=appSettings[clean?"qrCleanTableSound":"qrCallWaiterSound"]!==false;
                 const buzzerOnlyEnabled=appSettings[clean?"qrCleanTableBuzzer":"qrCallWaiterBuzzer"]===true;
                 if(notificationEnabled)showQrTableServiceRequestToast(request);
-                if(voiceAndBuzzerEnabled&&qrServiceVoiceOperational)voiceRequests.push(request);
-                if(voiceAndBuzzerEnabled||buzzerOnlyEnabled)buzzerCount++;
+                const soundEnabled=voiceAndBuzzerEnabled||buzzerOnlyEnabled;
+                let nativeHandled=false;
+                if(window.cafePOSDesktop?.notifyTableServiceAlert&&(notificationEnabled||soundEnabled)){
+                    try{
+                        const nativeResult=await window.cafePOSDesktop.notifyTableServiceAlert({
+                            requestType:clean?"clean_table":"call_waiter",
+                            tableNumber:request.table_number,
+                            notification:notificationEnabled,
+                            sound:soundEnabled,
+                            voice:voiceAndBuzzerEnabled&&qrServiceVoiceOperational
+                        });
+                        nativeHandled=nativeResult?.handled===true;
+                    }catch(error){console.warn("Windows table-service notification failed:",error.message);}
+                }
+                if(voiceAndBuzzerEnabled&&qrServiceVoiceOperational&&!nativeHandled)voiceRequests.push(request);
+                if(soundEnabled&&!nativeHandled)buzzerCount++;
             }
             voiceRequests.forEach(queueQrTableServiceVoice);
             if(buzzerCount){
@@ -13518,6 +13557,7 @@ async function pollQrTableServiceAlerts(force=false,suppliedResult=undefined){
                 }
             }
         }
+
         posQrServiceRequestCursor=Math.max(posQrServiceRequestCursor,Number(result.cursorId||result.latestId||0));
         saveNotificationCursor("service",posQrServiceRequestCursor);
     }catch(error){if(generation===posQrServiceRequestGeneration)console.warn("QR table service notification check failed:",error.message);}

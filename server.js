@@ -6019,20 +6019,35 @@ async function replaceOrderItemsPreservingKOT(db, businessId, orderId, items, { 
         const identity = kotLineIdentity(item);
         newQuantitiesByIdentity.set(identity, (newQuantitiesByIdentity.get(identity) || 0) + Math.max(0, Number(item.quantity) || 0));
     }
-    const cancellationReasonRows = [];
-    for (const entry of (Array.isArray(itemCancellationReasons) ? itemCancellationReasons : [])) {
-        const oldItem = oldItemsById.get(Number(entry?.orderItemId));
-        const reason = String(entry?.reason || "").trim().slice(0, 120);
-        const quantity = Number(entry?.quantity ?? 1);
-        if (!oldItem || !reason || !allowedCancellationReasons.includes(reason) || !Number.isInteger(quantity) || quantity < 1 || quantity > 999) {
-            throw Object.assign(new Error("Choose a valid cancellation reason for each removed item."), { status: 400 });
-        }
-        cancellationReasonRows.push({ identity: kotLineIdentity(oldItem), itemName: String(oldItem.item_name || "Item"), reason, quantity });
-    }
-    const cancellationEvents = [];
+    const removedQuantitiesByIdentity = new Map();
     for (const [identity, oldQuantity] of oldQuantitiesByIdentity) {
         const removedQuantity = Math.max(0, oldQuantity - (newQuantitiesByIdentity.get(identity) || 0));
-        if (!removedQuantity) continue;
+        if (removedQuantity > 0) removedQuantitiesByIdentity.set(identity, removedQuantity);
+    }
+    const cancellationReasonRows = [];
+    for (const entry of (Array.isArray(itemCancellationReasons) ? itemCancellationReasons : [])) {
+        let oldItem = oldItemsById.get(Number(entry?.orderItemId ?? entry?.order_item_id));
+        if (!oldItem && (entry?.menuId ?? entry?.menu_id) !== undefined && (entry?.itemName ?? entry?.item_name)) {
+            const reasonIdentity = kotLineIdentity({
+                menu_id: entry.menuId ?? entry.menu_id,
+                variant_id: entry.variantId ?? entry.variant_id,
+                item_name: entry.itemName ?? entry.item_name,
+                options: entry.options || []
+            });
+            oldItem = oldItems.rows.find(item => kotLineIdentity(item) === reasonIdentity) || null;
+        }
+        if (!oldItem) continue; // A retry may carry IDs from item rows replaced by an earlier successful write.
+        const identity = kotLineIdentity(oldItem);
+        if (!(removedQuantitiesByIdentity.get(identity) > 0)) continue; // Ignore stale reasons when this save removes nothing from that line.
+        const reason = String(entry?.reason || "").trim().slice(0, 120);
+        const quantity = Number(entry?.quantity ?? 1);
+        if (!reason || !allowedCancellationReasons.includes(reason) || !Number.isInteger(quantity) || quantity < 1 || quantity > 999) {
+            throw Object.assign(new Error("Choose a valid cancellation reason for each removed item."), { status: 400 });
+        }
+        cancellationReasonRows.push({ identity, itemName: String(oldItem.item_name || "Item"), reason, quantity });
+    }
+    const cancellationEvents = [];
+    for (const [identity, removedQuantity] of removedQuantitiesByIdentity) {
         const providedReasons = cancellationReasonRows.filter(row => row.identity === identity);
         const reasonQuantity = providedReasons.reduce((sum, row) => sum + row.quantity, 0);
         if (reasonQuantity < removedQuantity) {
