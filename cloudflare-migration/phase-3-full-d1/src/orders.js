@@ -26,6 +26,23 @@ function parseJson(value, fallback) {
   try { return JSON.parse(value); } catch { return fallback; }
 }
 
+async function actorHasFeaturePermission(env, businessId, userId, featureKey) {
+  const id = Number(userId);
+  if (!Number.isSafeInteger(id) || id <= 0) return false;
+  const actor = await env.DB.prepare(`
+    SELECT u.active, u.is_blocked, u.is_owner, u.permissions_override,
+      COALESCE(u.permissions_override, p.permissions, '{}') AS permissions
+    FROM app_users u
+    LEFT JOIN access_profiles p ON p.id = u.profile_id AND p.business_id = u.business_id
+    WHERE u.id = ? AND u.business_id = ? LIMIT 1
+  `).bind(id, businessId).first();
+  if (!actor || Number(actor.active) !== 1 || Number(actor.is_blocked) === 1) return false;
+  if (Number(actor.is_owner) === 1 && actor.permissions_override == null) return true;
+  const permissions = parseJson(actor.permissions, {});
+  const value = permissions && typeof permissions === "object" ? permissions[`pos_feature.${featureKey}`] : false;
+  return value === true || value === 1 || ["true", "1"].includes(String(value || "").trim().toLowerCase());
+}
+
 export function money(value) {
   return Math.round((Number(value) + Number.EPSILON) * 100) / 100;
 }
@@ -140,8 +157,11 @@ async function resolveBillingRules(env, businessId, settings, body, channelKey, 
   }
 
   const readAdjustment = async (rawId, expectedKind, fallbackId, fallbackName) => {
-    const value = rawId ?? fallbackId ?? null;
-    if (value === null || value === undefined || value === "") return { id: null, name: String(fallbackName || "").trim().slice(0, 120) || null, reasonRequired: true };
+    // `valueOrFallback` has already applied fallback values for omitted fields.
+    // Preserve an explicit null so a cleared saved rule does not silently
+    // reattach the old rule during a manual discount edit.
+    const value = rawId === undefined ? fallbackId ?? null : rawId;
+    if (value === null || value === undefined || value === "") return { id: null, name: String(fallbackName || "").trim().slice(0, 120) || null, reasonRequired: false };
     const id = Number(value);
     if (!Number.isSafeInteger(id) || id <= 0) throw failure(400, "The selected discount or charge is invalid.");
     let row;
@@ -332,10 +352,14 @@ export async function createOpenOrder(request, env, businessId, bridgeClaims) {
     const billingRules = await resolveBillingRules(env, businessId, settings, body, channel.key);
     const discountOverride = body.discountOverride === true || body.discount_override === true;
     const chargeOverride = body.chargeOverride === true || body.charge_override === true;
-    if (discountOverride && bridgeClaims.can_override_discount !== true) throw failure(403, "You do not have permission to override discounts.");
+    const needsDiscountOverride = discountOverride || (discount > 0 && !billingRules.discountAdjustmentId && !billingRules.marketingDealId);
+    const canOverrideDiscount = needsDiscountOverride
+      ? await actorHasFeaturePermission(env, businessId, bridgeClaims.sub, "override_discount")
+      : false;
+    if (discountOverride && !canOverrideDiscount) throw failure(403, "You do not have permission to override discounts.");
     if (chargeOverride && bridgeClaims.can_override_charge !== true) throw failure(403, "You do not have permission to override charges.");
     if (discount > 0 && !billingRules.discountAdjustmentId && !billingRules.marketingDealId
-      && (!discountOverride || bridgeClaims.can_override_discount !== true)) throw failure(403, "Manual discounts require the Override Discount permission.");
+      && (!discountOverride || !canOverrideDiscount)) throw failure(403, "Manual discounts require the Override Discount permission.");
     if (serviceCharge > 0 && !billingRules.chargeAdjustmentId
       && (!chargeOverride || bridgeClaims.can_override_charge !== true)) throw failure(403, "Manual charges require the Override Charge permission.");
 
@@ -610,12 +634,16 @@ export async function updateOpenOrder(request, env, businessId, bridgeClaims, or
     });
     const discountOverride = body.discountOverride === true || body.discount_override === true;
     const chargeOverride = body.chargeOverride === true || body.charge_override === true;
-    if (discountOverride && bridgeClaims.can_override_discount !== true) throw failure(403, "You do not have permission to override discounts.");
-    if (chargeOverride && bridgeClaims.can_override_charge !== true) throw failure(403, "You do not have permission to override charges.");
     const oldManualDiscount = Math.max(0, Number(order.discount || 0) - oldItemDiscountTotal);
-    if (!billingRules.discountAdjustmentId && !billingRules.marketingDealId
-      && Math.abs(discount - oldManualDiscount) > 0.009
-      && (!discountOverride || bridgeClaims.can_override_discount !== true)) throw failure(403, "Changing a manual discount requires the Override Discount permission.");
+    const manualDiscountChanged = !billingRules.discountAdjustmentId && !billingRules.marketingDealId
+      && Math.abs(discount - oldManualDiscount) > 0.009;
+    const needsDiscountOverride = discountOverride || manualDiscountChanged;
+    const canOverrideDiscount = needsDiscountOverride
+      ? await actorHasFeaturePermission(env, businessId, bridgeClaims.sub, "override_discount")
+      : false;
+    if (discountOverride && !canOverrideDiscount) throw failure(403, "You do not have permission to override discounts.");
+    if (chargeOverride && bridgeClaims.can_override_charge !== true) throw failure(403, "You do not have permission to override charges.");
+    if (manualDiscountChanged && (!discountOverride || !canOverrideDiscount)) throw failure(403, "Changing a manual discount requires the Override Discount permission.");
     if (!billingRules.chargeAdjustmentId
       && Math.abs(serviceCharge - Number(order.service_charge || 0)) > 0.009
       && (!chargeOverride || bridgeClaims.can_override_charge !== true)) throw failure(403, "Changing a manual charge requires the Override Charge permission.");

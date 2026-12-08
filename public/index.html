@@ -604,8 +604,6 @@
                             </div>
                         </div>
 
-                        <label id="billingPaxField" class="billing-pax-field" hidden for="billingPax"><span>Guests at table</span><input id="billingPax" type="number" min="1" step="1" value="1" inputmode="numeric" aria-label="Number of people at the table"></label>
-
                         <div id="cartItems" class="billing-cart-items"><p class="empty">Select a table and add items.</p></div>
 
                         <div id="billingCustomerPanel" class="billing-customer-panel" role="region" aria-label="Customer information">
@@ -3394,12 +3392,20 @@ Visit Again 😊</p>
             <button class="close-btn" type="button" onclick="closeBillingAdjustmentsDialog()" aria-label="Close">✕</button>
         </div>
         <div class="billing-adjustment-dialog-grid">
-            <div id="billingDiscountReasonWrap" class="billing-adjustment-dialog-card billing-discount-reason-card" hidden><div class="billing-adjustment-dialog-heading"><span>✎</span><div><strong>Discount reason</strong><small id="billingDiscountReasonHint">Required for this discount</small></div></div><label for="billingDiscountReason">Choose a reason</label><select id="billingDiscountReason" onchange="updateBillingAdjustmentSummary()"><option value="">Select a discount reason</option></select></div>
-            <div class="billing-adjustment-dialog-card"><div class="billing-adjustment-dialog-heading"><span>−</span><div><strong>Order discount</strong><small>Reduce the full bill total</small></div></div><label for="billingDiscountSelect">Choose an order-level discount</label><select id="billingDiscountSelect" onchange="onBillingDiscountRuleChanged()"><option value="">No discount</option></select><div id="billingDiscountOverrideWrap" class="form-group" hidden><label for="billingDiscountOverride">Override discount amount (₹)</label><input id="billingDiscountOverride" type="number" min="0" step="0.01" inputmode="decimal" placeholder="Optional · replaces the selected discount" oninput="updateCart();updateBillingAdjustmentSummary()"><small>Fixed amount for this order. Requires the Override Discount permission.</small></div><small id="billingDiscountRuleHelp" class="billing-adjustment-rule-help" role="status" aria-live="polite">No discount selected.</small></div>
+            <div class="billing-adjustment-dialog-card"><div class="billing-adjustment-dialog-heading"><span>−</span><div><strong>Order discount</strong><small>Reduce the full bill total</small></div></div><label for="billingDiscountSelect">Choose an order-level discount</label><select id="billingDiscountSelect" onchange="onBillingDiscountRuleChanged()"><option value="">No discount</option></select><div id="billingDiscountOverrideWrap" class="form-group" hidden><label for="billingDiscountOverride">Override discount amount (₹)</label><input id="billingDiscountOverride" type="number" min="0" step="0.01" inputmode="decimal" placeholder="Optional · replaces the selected discount" oninput="updateCart();updateBillingAdjustmentSummary()" onchange="onBillingDiscountOverrideChanged()"><small>Fixed amount for this order. Requires the Override Discount permission.</small></div><small id="billingDiscountRuleHelp" class="billing-adjustment-rule-help" role="status" aria-live="polite">No discount selected.</small></div>
             <div class="billing-adjustment-dialog-card"><div class="billing-adjustment-dialog-heading charge"><span>＋</span><div><strong>Charge</strong><small>Add a service charge</small></div></div><label for="billingChargeSelect">Choose a charge</label><select id="billingChargeSelect" onchange="onBillingChargeRuleChanged()"><option value="">No charge</option></select><div id="billingChargeOverrideWrap" class="form-group" hidden><label for="billingChargeOverride">Override charge amount (₹)</label><input id="billingChargeOverride" type="number" min="0" step="0.01" inputmode="decimal" placeholder="Optional · replaces the selected charge" oninput="updateCart();updateBillingAdjustmentSummary()"><small>Fixed amount for this order. Requires the Override Charge permission.</small></div><small id="billingChargeRuleHelp" class="billing-adjustment-rule-help">No charge selected.</small></div>
         </div>
-        <div class="billing-adjustments-dialog-footer"><span id="billingAdjustmentDialogTotal">Order total: ₹0</span><div><button type="button" class="table-action-btn" onclick="clearBillingAdjustmentsDialog()">Clear selections</button><button type="button" class="cancel-btn" onclick="closeBillingAdjustmentsDialog()">Cancel</button><button type="button" id="billingAdjustmentApplyButton" class="big-btn" onclick="closeBillingAdjustmentsDialog()">Apply</button></div></div>
+        <div class="billing-adjustments-dialog-footer"><span id="billingAdjustmentDialogTotal">Order total: ₹0</span><div><button type="button" class="table-action-btn" onclick="clearBillingAdjustmentsDialog()">Clear selections</button><button type="button" class="cancel-btn" onclick="closeBillingAdjustmentsDialog()">Cancel</button><button type="button" id="billingAdjustmentApplyButton" class="big-btn" onclick="applyBillingAdjustmentsDialog()">Apply</button></div></div>
         <button type="button" class="billing-adjustment-create-link" onclick="closeBillingAdjustmentsDialog();openBillingAdjustmentModal()">＋ Create a discount or charge rule</button>
+    </div>
+</div>
+
+<div id="billingDiscountReasonPrompt" class="modal billing-discount-reason-prompt" role="dialog" aria-modal="true" aria-labelledby="billingDiscountReasonPromptTitle" style="display:none">
+    <div class="modal-content billing-discount-reason-dialog">
+        <div class="modal-header"><div><span class="module-eyebrow">DISCOUNT DETAILS</span><h2 id="billingDiscountReasonPromptTitle">Choose a discount reason</h2><p id="billingDiscountReasonPromptDescription">Select the reason for applying this discount.</p></div><button class="close-btn" type="button" onclick="cancelBillingDiscountReasonPrompt()" aria-label="Cancel discount reason">✕</button></div>
+        <div class="form-group"><label for="billingDiscountReason">Discount reason</label><select id="billingDiscountReason" onchange="clearBillingDiscountReasonPromptError()"><option value="">Select a discount reason</option></select></div>
+        <p id="billingDiscountReasonPromptError" class="billing-discount-reason-error" role="alert" aria-live="polite" hidden></p>
+        <div class="modal-actions billing-discount-reason-actions"><button type="button" class="table-action-btn" onclick="cancelBillingDiscountReasonPrompt()">Cancel</button><button type="button" class="big-btn" onclick="confirmBillingDiscountReasonPrompt()">Apply reason</button></div>
     </div>
 </div>
 
@@ -3411,7 +3417,7 @@ Visit Again 😊</p>
             <div><span>Business type</span><strong id="aboutBusinessType">—</strong></div>
             <div><span>Device</span><strong id="aboutDevice">—</strong></div>
         </div>
-        <div class="business-about-footer"><span>POS version</span><strong>Slash · 1.0.0.2</strong></div>
+        <div class="business-about-footer"><span>POS version</span><strong>Slash · 1.0.0.3</strong></div>
         <button type="button" class="big-btn" onclick="closeBusinessAbout()">Close</button>
     </div>
 </div>

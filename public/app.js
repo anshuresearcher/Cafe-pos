@@ -125,6 +125,7 @@ function handleAutomaticLogout(message = "Your session has expired. Please login
 let cart = [];
 let cartItemCancellationReasons = [];
 let orderType = "Takeaway";
+let currentBillingPax = 1;
 let currentBillingPOSModuleKey = "newOrder";
 // Empty until settings are loaded. This lets the saved POS preference choose the
 // first channel for a fresh billing session instead of silently keeping Takeaway.
@@ -149,6 +150,8 @@ let currentReservations = [];
 let reservationAutoRefreshTimer = null;
 let billingAdjustments = [];
 let billingOverrideBaseline = { discount: null, charge: null };
+let billingDiscountReasonPromptContext = null;
+let billingDiscountSelectionSnapshot = null;
 let currentPayments = [];
 let accessUsers = [];
 let accessProfiles = [];
@@ -742,11 +745,14 @@ function hasPermission(moduleKey, action="view") {
     if (currentUser.is_owner === true && currentUser.permissions_override === null) return true;
     return currentUser.permissions?.[`${moduleKey}.${action}`] === true;
 }
+function isPermissionEnabled(value){
+    return value===true||value===1||["true","1"].includes(String(value||"").trim().toLowerCase());
+}
 function hasFeaturePermission(featureKey) {
     if (!currentUser) return false;
     if (currentUser.is_owner === true && currentUser.permissions_override === null) return true;
     const key = String(featureKey || "").startsWith("pos_feature.") ? String(featureKey) : accessFeaturePermissionKey(featureKey);
-    return currentUser.permissions?.[key] === true;
+    return isPermissionEnabled(currentUser.permissions?.[key]);
 }
 function isAdminPOSUser(){
     return currentUser?.is_owner === true || String(currentUser?.profile_name || "").trim().toLocaleLowerCase() === "admin";
@@ -2088,15 +2094,23 @@ function setOrderType(type, preserveSaleChannel = false) {
 
 function setBillingPaxForTable(tableNumber, value = null) {
     const input = document.getElementById("billingPax");
-    if (!input) return;
     const table = tableNumber && Array.isArray(restaurantTables)
         ? restaurantTables.find(entry => String(entry.table_number) === String(tableNumber))
         : null;
     const capacity = Number(table?.capacity) || 0;
-    if (capacity > 0) input.max = String(capacity);
-    else input.removeAttribute("max");
-    const current = Number(value ?? input.value) || 1;
-    input.value = String(Math.max(1, Math.min(current, capacity || current)));
+    if (input) {
+        if (capacity > 0) input.max = String(capacity);
+        else input.removeAttribute("max");
+    }
+    const current = Number(value ?? input?.value ?? currentBillingPax) || 1;
+    currentBillingPax = Math.max(1, Math.floor(Math.min(current, capacity || current)));
+    if (input) input.value = String(currentBillingPax);
+}
+
+function getCurrentBillingPax() {
+    const input = document.getElementById("billingPax");
+    const pax = Number(input?.value ?? currentBillingPax) || 1;
+    return Math.max(1, Math.floor(pax));
 }
 
 function addToCart(id,name,price,menuItem=null,variant=null,options=[],basePrice=price,quantity=1,itemDiscountRuleId=null){
@@ -2475,13 +2489,6 @@ function configureBillingOverrideInputs(){
     if (chargeInput) chargeInput.readOnly = !chargeAllowed;
 }
 
-function onBillingDiscountRuleChanged(){
-    const input = document.getElementById("billingDiscountOverride");
-    if (input) input.value = "";
-    updateCart();
-    updateBillingAdjustmentSummary();
-}
-
 function onBillingChargeRuleChanged(){
     const input = document.getElementById("billingChargeOverride");
     if (input) input.value = "";
@@ -2521,9 +2528,9 @@ function getBillingBreakdown() {
     const itemDiscountRequiresReason = cart.some(item => {
         const ruleId=Number(item.itemDiscountRuleId)||0;
         const rule=ruleId?getSelectedBillingAdjustment(ruleId):null;
-        return ruleId>0&&rule?.reason_required!==false;
+        return ruleId>0&&rule?.reason_required===true;
     });
-    const orderDiscountRequiresReason = orderDiscount>0 && (hasManualDiscount || !effectiveDiscountRule || effectiveDiscountRule.reason_required!==false);
+    const orderDiscountRequiresReason = orderDiscount>0 && !hasManualDiscount && discountRule?.source!=="marketing" && discountRule?.reason_required===true;
     const discountReasonRequired = Boolean((itemDiscount>0&&itemDiscountRequiresReason)||(orderDiscount>0&&orderDiscountRequiresReason));
     const marketingEligibility = !hasManualDiscount && discountRule?.source === "marketing"
         ? marketingDealCartEligibility(discountRule, remainingLines)
@@ -2577,7 +2584,7 @@ function getBillingBreakdown() {
     return {
         subtotal, discount, orderDiscount, itemDiscount, itemDiscounts, serviceCharge, gst, inclusiveTax, exclusiveTax,
         total, unroundedTotal, roundingAdjustment: total - unroundedTotal, roundingMode, taxable, gstRate: null, taxesByRate, taxBreakdown,
-        discountReason: String(document.getElementById("billingDiscountReason") ? document.getElementById("billingDiscountReason").value : currentOpenOrderData?.order?.discount_adjustment_name || "").trim(),
+        discountReason: discountReasonRequired ? String(document.getElementById("billingDiscountReason") ? document.getElementById("billingDiscountReason").value : currentOpenOrderData?.order?.discount_adjustment_name || "").trim() : "",
         discountReasonRequired,
         discountId: hasManualDiscount || discountRule?.source === "marketing" ? null : discountRule?.id || null,
         chargeId: hasManualCharge ? null : chargeRule?.id || null,
@@ -2619,10 +2626,6 @@ function updateBill() {
 
 
     setText("discountAmount", money(b.discount));
-    const discountReasonWrap = document.getElementById("billingDiscountReasonWrap");
-    if (discountReasonWrap) discountReasonWrap.hidden = Number(b.discount || 0) <= 0;
-    const discountReasonHint=document.getElementById("billingDiscountReasonHint");
-    if(discountReasonHint)discountReasonHint.textContent=b.discountReasonRequired?"Required for this discount":"Optional for this discount";
     setText("serviceChargeAmount", money(b.serviceCharge));
     const roundingRow = document.getElementById("billingRoundingRow");
     if (roundingRow) roundingRow.style.display = Math.abs(Number(b.roundingAdjustment || 0)) < 0.005 ? "none" : "flex";
@@ -2656,7 +2659,7 @@ function previewCurrentBill() {
         orderType,
         billingSettingsSnapshot: currentOpenOrderData?.order?.billing_settings_snapshot || billingSettingsSnapshotForChannel(),
         tableNumber: document.getElementById("tableNumber")?.value || null,
-        pax: orderType === "Dine-in" ? Number(document.getElementById("billingPax")?.value || 1) : null,
+        pax: orderType === "Dine-in" ? getCurrentBillingPax() : null,
         subtotal: breakdown.subtotal,
         discount: breakdown.discount,
         discountName: breakdown.discountName,
@@ -2941,6 +2944,7 @@ function clearNewOrderDraft() {
 
 function resetBillingOverrideFields(){
     billingOverrideBaseline = { discount: null, charge: null };
+    billingDiscountSelectionSnapshot = null;
     ["billingDiscountOverride","billingChargeOverride"].forEach(id=>{const input=document.getElementById(id);if(input)input.value="";});
     const discountReason=document.getElementById("billingDiscountReason");
     if(discountReason)discountReason.value="";
@@ -3961,7 +3965,7 @@ async function completeOrder(paymentMethod, paymentOptions = {}) {
         }
         const checkoutCustomerId = safeBillingCustomerId(billingCustomer?.id ?? (currentOpenOrderId ? priorOrder.customer_id : null));
         const orderPayload = {
-            orderType, saleChannelKey: orderSaleChannelKey, tableNumber, pax: orderType === "Dine-in" ? Number(document.getElementById("billingPax")?.value || 1) : null, subtotal, gst, total, paymentMethod,
+            orderType, saleChannelKey: orderSaleChannelKey, tableNumber, pax: orderType === "Dine-in" ? getCurrentBillingPax() : null, subtotal, gst, total, paymentMethod,
             customerId: checkoutCustomerId,
             discount: b.orderDiscount, serviceCharge: b.serviceCharge,
             discountOverride: b.discountOverride, chargeOverride: b.chargeOverride,
@@ -4057,7 +4061,7 @@ async function completeOrder(paymentMethod, paymentOptions = {}) {
             invoiceNumber: invoice?.invoice_number || null,
             orderType: completedOrder.order_type || orderType,
             tableNumber: completedOrder.table_number || tableNumber,
-            pax: completedOrder.pax || (orderType === "Dine-in" ? Number(document.getElementById("billingPax")?.value || 1) : null),
+            pax: completedOrder.pax || (orderType === "Dine-in" ? getCurrentBillingPax() : null),
             subtotal: Number(completedOrder.subtotal ?? subtotal),
             discount: Number(completedOrder.discount ?? b.discount),
             discountName: b.discountName,
@@ -4164,7 +4168,7 @@ async function saveOpenOrder(options = {}) {
             const result = await api(`/orders/${openOrderId}`, {
                 method: "PUT",
                 body: JSON.stringify({
-                    orderType: orderTypeToSave, saleChannelKey: orderSaleChannelKey, tableNumber, pax: orderTypeToSave === "Dine-in" ? Number(document.getElementById("billingPax")?.value || 1) : null, subtotal, gst: b.gst, total: b.total,
+                    orderType: orderTypeToSave, saleChannelKey: orderSaleChannelKey, tableNumber, pax: orderTypeToSave === "Dine-in" ? getCurrentBillingPax() : null, subtotal, gst: b.gst, total: b.total,
                     paymentMethod: openOrderData?.order?.payment_method || null,
                     customerId: safeBillingCustomerId(billingCustomer?.id ?? (openOrderId ? openOrderData?.order?.customer_id : null)),
                     discount: b.orderDiscount,
@@ -4205,7 +4209,7 @@ async function saveOpenOrder(options = {}) {
         const result = await api("/orders", {
             method: "POST",
             body: JSON.stringify({
-                orderNumber, orderType: orderTypeToSave, saleChannelKey: orderSaleChannelKey, tableNumber, pax: orderTypeToSave === "Dine-in" ? Number(document.getElementById("billingPax")?.value || 1) : null, subtotal,
+                orderNumber, orderType: orderTypeToSave, saleChannelKey: orderSaleChannelKey, tableNumber, pax: orderTypeToSave === "Dine-in" ? getCurrentBillingPax() : null, subtotal,
                 gst: b.gst, total: b.total, paymentMethod: null,
                 customerId: safeBillingCustomerId(billingCustomer?.id),
                 discount: b.orderDiscount, serviceCharge: b.serviceCharge,
@@ -5764,8 +5768,7 @@ async function startTableViewOrder() {
             });
         }
         table.server_name = serverName;
-        setBillingPaxForTable(table.table_number, guestCount);
-        await selectBillingTable(table.table_number, "Available");
+        await selectBillingTable(table.table_number, "Available", guestCount);
     } catch (error) {
         if (button) { button.disabled = false; button.textContent = "＋ Start order"; }
         showProfileToast(error.message || "Could not open this table.");
@@ -8742,7 +8745,7 @@ function normalizeAccessPermissions(permissions) {
     const result = defaultAccessPermissions();
     if (permissions && typeof permissions === "object") {
         Object.keys(result).forEach(function(key) {
-            if (permissions[key] !== undefined) result[key] = Boolean(permissions[key]);
+            if (permissions[key] !== undefined) result[key] = isPermissionEnabled(permissions[key]);
         });
     }
     if (permissions && permissions["orders.edit_closed"] !== undefined) result["orders.edit_closed"] = Boolean(permissions["orders.edit_closed"]);
@@ -9120,34 +9123,32 @@ function normalizeBillingAdjustments(items) {
     }));
 }
 
-function renderBillingDiscountReasonOptions(existingReason = "") {
+function renderBillingDiscountReasonOptions(existingReason = "", includeExisting = true) {
     const select = document.getElementById("billingDiscountReason");
     if (!select) return;
     const selected = String(existingReason || select.value || "").trim();
     const reasons = normalizeDiscountReasons(appSettings.discountReasons ?? DEFAULT_DISCOUNT_REASONS);
-    if (selected && !reasons.includes(selected)) reasons.unshift(selected);
+    if (includeExisting && selected && !reasons.includes(selected)) reasons.unshift(selected);
     select.innerHTML = "<option value=\"\">Select a discount reason</option>" + reasons.map(reason =>
         "<option value=\"" + esc(reason) + "\">" + esc(reason) + "</option>"
     ).join("");
     if ([...select.options].some(option => option.value === selected)) select.value = selected;
 }
 
-function validateBillingDiscountReason(breakdown = getBillingBreakdown()) {
+function validateBillingDiscountReason(breakdown = getBillingBreakdown(), promptType = "save") {
     if (Number(breakdown?.discount || 0) <= 0) return true;
+    if (breakdown?.discountReasonRequired !== true) return true;
     const reason = String(breakdown?.discountReason || "").trim();
     const savedReason = String(currentOpenOrderData?.order?.discount_adjustment_name || "").trim();
     const savedDiscount = Number(currentOpenOrderData?.order?.discount || 0);
     const unchangedExistingReason = reason && reason === savedReason && Math.abs(Number(breakdown.discount || 0) - savedDiscount) < 0.01;
     const allowed = normalizeDiscountReasons(appSettings.discountReasons ?? DEFAULT_DISCOUNT_REASONS);
     if (!reason) {
-        if(breakdown?.discountReasonRequired===false)return true;
-        showProfileToast("Choose a discount reason before saving this bill.");
-        document.getElementById("billingDiscountReason")?.focus();
+        openBillingDiscountReasonPrompt({ type: promptType });
         return false;
     }
     if (!allowed.includes(reason) && !unchangedExistingReason) {
-        showProfileToast("Choose an active discount reason from Settings.");
-        document.getElementById("billingDiscountReason")?.focus();
+        openBillingDiscountReasonPrompt({ type: promptType }, "Choose an active discount reason from Settings.");
         return false;
     }
     return true;
@@ -9212,20 +9213,164 @@ function getCartItemDiscountAmount(item){
 
 function setCartItemDiscount(index,ruleId){
     const item=cart[Number(index)];if(!item)return;
-    item.itemDiscountRuleId=Number(ruleId)||null;
+    const previousRuleId=Number(item.itemDiscountRuleId)||null;
+    const nextRuleId=Number(ruleId)||null;
+    if(previousRuleId===nextRuleId)return;
+    const previousReason=String(document.getElementById("billingDiscountReason")?.value||"");
+    item.itemDiscountRuleId=nextRuleId;
+    const selectedRule=getSelectedBillingAdjustment(nextRuleId);
+    const itemRequiresReason=Boolean(nextRuleId&&selectedRule?.reason_required===true&&getCartItemDiscountAmount(item)>0);
+    const breakdown=getBillingBreakdown();
+    if(itemRequiresReason){
+        document.getElementById("billingDiscountReason").value="";
+        openBillingDiscountReasonPrompt({type:"item",index:Number(index),previousRuleId,previousReason,ruleName:selectedRule?.name||"item discount"});
+    }else if(!breakdown.discountReasonRequired){
+        document.getElementById("billingDiscountReason").value="";
+    }
     updateCart();
+    updateBillingAdjustmentSummary();
 }
 
 function openBillingAdjustmentsDialog(){
     configureBillingOverrideInputs();
+    billingDiscountSelectionSnapshot=readBillingDiscountSelectionSnapshot();
     updateBillingAdjustmentSummary();
     const dialog=document.getElementById("billingAdjustmentsDialog");
     if(dialog)dialog.style.display="flex";
 }
 
-function closeBillingAdjustmentsDialog(){document.getElementById("billingAdjustmentsDialog")?.style.setProperty("display","none");}
+function closeBillingAdjustmentsDialog(){
+    if(billingDiscountReasonPromptContext)cancelBillingDiscountReasonPrompt();
+    document.getElementById("billingAdjustmentsDialog")?.style.setProperty("display","none");
+}
+
+function readBillingDiscountSelectionSnapshot(){
+    return {
+        discountId:document.getElementById("billingDiscountSelect")?.value||"",
+        override:document.getElementById("billingDiscountOverride")?.value||"",
+        reason:document.getElementById("billingDiscountReason")?.value||""
+    };
+}
+
+function commitBillingDiscountSelectionSnapshot(){billingDiscountSelectionSnapshot=readBillingDiscountSelectionSnapshot();}
+
+function onBillingDiscountRuleChanged(){
+    const previous=billingDiscountSelectionSnapshot||readBillingDiscountSelectionSnapshot();
+    const select=document.getElementById("billingDiscountSelect");
+    const nextId=select?.value||"";
+    const input=document.getElementById("billingDiscountOverride");
+    if(input)input.value="";
+    updateCart();
+    updateBillingAdjustmentSummary();
+    const breakdown=getBillingBreakdown();
+    const rule=nextId&&!nextId.startsWith("marketing:")?getSelectedBillingAdjustment(nextId):null;
+    const selectedRuleRequiresReason=nextId!==previous.discountId&&Number(breakdown.orderDiscount||0)>0&&rule?.reason_required===true;
+    if(selectedRuleRequiresReason){
+        document.getElementById("billingDiscountReason").value="";
+        updateCart();
+        updateBillingAdjustmentSummary();
+        openBillingDiscountReasonPrompt({type:"order",previous,ruleName:rule?.name||"discount"});
+        return;
+    }
+    if(nextId!==previous.discountId&&!breakdown.discountReasonRequired){
+        document.getElementById("billingDiscountReason").value="";
+        updateCart();
+        updateBillingAdjustmentSummary();
+    }
+    commitBillingDiscountSelectionSnapshot();
+}
+
+function onBillingDiscountOverrideChanged(){
+    updateCart();
+    updateBillingAdjustmentSummary();
+    const breakdown=getBillingBreakdown();
+    if(!breakdown.discountReasonRequired){
+        document.getElementById("billingDiscountReason").value="";
+        updateCart();
+        updateBillingAdjustmentSummary();
+    }
+    commitBillingDiscountSelectionSnapshot();
+}
+
+function openBillingDiscountReasonPrompt(context={}, errorMessage=""){
+    const prompt=document.getElementById("billingDiscountReasonPrompt");
+    const select=document.getElementById("billingDiscountReason");
+    if(!prompt||!select)return;
+    billingDiscountReasonPromptContext=context||{};
+    const existing=context.type==="save"?String(getBillingBreakdown().discountReason||""):"";
+    renderBillingDiscountReasonOptions(existing,false);
+    select.value=existing;
+    const name=String(context.ruleName||"this discount");
+    const description=document.getElementById("billingDiscountReasonPromptDescription");
+    if(description)description.textContent=`Select why “${name}” is being applied.`;
+    const title=document.getElementById("billingDiscountReasonPromptTitle");
+    if(title)title.textContent=context.type==="save"?"Discount reason required":"Choose a discount reason";
+    const error=document.getElementById("billingDiscountReasonPromptError");
+    if(error){error.textContent=errorMessage;error.hidden=!errorMessage;}
+    prompt.style.display="flex";
+    window.setTimeout(()=>select.focus(),0);
+}
+
+function clearBillingDiscountReasonPromptError(){
+    const error=document.getElementById("billingDiscountReasonPromptError");
+    if(error){error.textContent="";error.hidden=true;}
+}
+
+function confirmBillingDiscountReasonPrompt(){
+    const reason=String(document.getElementById("billingDiscountReason")?.value||"").trim();
+    const allowed=normalizeDiscountReasons(appSettings.discountReasons??DEFAULT_DISCOUNT_REASONS);
+    if(!reason||!allowed.includes(reason)){
+        const error=document.getElementById("billingDiscountReasonPromptError");
+        if(error){error.textContent="Choose a reason from the list to continue.";error.hidden=false;}
+        return;
+    }
+    const context=billingDiscountReasonPromptContext||{};
+    billingDiscountReasonPromptContext=null;
+    document.getElementById("billingDiscountReasonPrompt").style.display="none";
+    updateCart();
+    updateBillingAdjustmentSummary();
+    commitBillingDiscountSelectionSnapshot();
+    if(context.type==="apply"){
+        document.getElementById("billingAdjustmentsDialog")?.style.setProperty("display","none");
+    }else if(context.type==="save"){
+        showProfileToast("Discount reason saved. Click Save again to continue.");
+    }
+}
+
+function cancelBillingDiscountReasonPrompt(){
+    const context=billingDiscountReasonPromptContext||{};
+    billingDiscountReasonPromptContext=null;
+    document.getElementById("billingDiscountReasonPrompt")?.style.setProperty("display","none");
+    if(context.type==="order"&&context.previous){
+        const select=document.getElementById("billingDiscountSelect");
+        const override=document.getElementById("billingDiscountOverride");
+        if(select)select.value=context.previous.discountId;
+        if(override)override.value=context.previous.override;
+        const reason=document.getElementById("billingDiscountReason");
+        if(reason)reason.value=context.previous.reason;
+    }else if(context.type==="item"){
+        const item=cart[Number(context.index)];
+        if(item)item.itemDiscountRuleId=context.previousRuleId;
+        const reason=document.getElementById("billingDiscountReason");
+        if(reason)reason.value=context.previousReason;
+    }
+    updateCart();
+    updateBillingAdjustmentSummary();
+    commitBillingDiscountSelectionSnapshot();
+}
+
+function applyBillingAdjustmentsDialog(){
+    const breakdown=getBillingBreakdown();
+    if(!validateBillingDiscountReason(breakdown,"apply"))return;
+    commitBillingDiscountSelectionSnapshot();
+    closeBillingAdjustmentsDialog();
+}
 
 function clearBillingAdjustmentsDialog(){
+    if(billingDiscountReasonPromptContext){
+        billingDiscountReasonPromptContext=null;
+        document.getElementById("billingDiscountReasonPrompt")?.style.setProperty("display","none");
+    }
     const discount=document.getElementById("billingDiscountSelect");
     const charge=document.getElementById("billingChargeSelect");
     const discountReason=document.getElementById("billingDiscountReason");
@@ -9239,6 +9384,7 @@ function clearBillingAdjustmentsDialog(){
     cart.forEach(item=>{item.itemDiscountRuleId=null;});
     updateCart();
     updateBillingAdjustmentSummary();
+    commitBillingDiscountSelectionSnapshot();
 }
 
 function updateBillingAdjustmentSummary(){
@@ -9778,7 +9924,7 @@ async function deleteMarketingDeal(id) {
     try { await api("/marketing/deals", { method: "PUT", body: JSON.stringify({ deals: next }) }); marketingDeals = next; renderMarketingDeals(); renderBillingAdjustmentSelectors(); }
     catch (error) { alert(error.message); }
 }
-async function selectBillingTable(tableNumber, status) {
+async function selectBillingTable(tableNumber, status, pax = null) {
     const normalized = String(status || "").toLowerCase();
     if (normalized !== "available" && normalized !== "occupied") return;
     const input = document.getElementById("tableNumber");
@@ -9813,7 +9959,7 @@ async function selectBillingTable(tableNumber, status) {
     selectedPOSChannelKey = getPOSChannelPreferences().tableView.defaultChannel;
     setOrderType("Dine-in", true);
     const selectedTable = (restaurantTables || []).find(table => String(table.table_number) === String(tableNumber));
-    const initialPax = selectedTable?.is_temporary ? selectedTable.capacity : document.getElementById("billingPax")?.value || 1;
+    const initialPax = pax ?? (selectedTable?.is_temporary ? selectedTable.capacity : 1);
     setBillingPaxForTable(tableNumber, initialPax);
     updateBillingTableSelection();
     showPage("new-order");

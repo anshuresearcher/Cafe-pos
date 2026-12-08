@@ -445,7 +445,6 @@ function createD1StagingBridgeToken(userId, businessId, scope, deviceId = null, 
         sub: Number(userId),
         business_id: Number(businessId),
         scope: String(scope),
-        can_override_discount: capabilities?.overrideDiscount === true,
         can_override_charge: capabilities?.overrideCharge === true,
         device_id: String(deviceId || "").trim().slice(0, 128) || null,
         notification_types: ["notifications.connect", "notifications.catchup"].includes(scope) && Array.isArray(capabilities?.notificationTypes)
@@ -1185,15 +1184,22 @@ async function featurePermissionsForRequest(req) {
     const isNonChargeable = [body.paymentMethod, body.payment_method, body.paymentMode, body.payment_mode, body.saleType, body.sale_type,
         checkout.paymentMethod, checkout.paymentMode]
         .some(value => /non[ -]?chargeable/i.test(String(value || ""))) || body.nonChargeable === true || body.non_chargeable === true || checkout.nonChargeable === true;
-    const hasDiscount = Boolean(body.discountAdjustmentId || body.marketingDealId || checkout.discountAdjustmentId || checkout.marketingDealId)
-        || Number(body.discount || body.discountAmount || body.discount_amount || checkout.discount || 0) > 0
+    const hasManualDiscountOverride = body.discountOverride === true || body.discount_override === true || checkout.discountOverride === true || checkout.discount_override === true;
+    const hasDiscountRule = Boolean(body.discountAdjustmentId || body.marketingDealId || checkout.discountAdjustmentId || checkout.marketingDealId)
         || [body.items, checkout.items].some(items => Array.isArray(items) && items.some(item => item && (item.itemDiscountRuleId || item.item_discount_rule_id)));
+    // Manual amounts are authorized by Override Discount and independently
+    // checked by the D1 order handler. Apply Discount is for selecting a saved
+    // discount or item-discount rule; requiring both blocked override-only staff.
+    const requiresApplyDiscount = hasDiscountRule;
     const orderIdPath = /^\/orders\/\d+(?:\/|$)/.test(path);
     // QR workflow transitions are authorized by kitchen.edit and handled by D1.
     // They do not edit bill contents, so do not query PostgreSQL for order state.
     const isQrWorkflowStatusUpdate = method === "PUT" && /^\/orders\/\d+\/qr-status$/.test(path);
 
-    if (body.discountOverride === true || body.discount_override === true || checkout.discountOverride === true) add("override_discount");
+    // Production D1 order writes verify this capability against the signed-in
+    // actor's current effective permissions in D1. Keep this Node-side check
+    // only for legacy PostgreSQL orders, which do not pass through that worker.
+    if (hasManualDiscountOverride && !d1StagingPosEnabledForRequest(req)) add("override_discount");
     if (body.chargeOverride === true || body.charge_override === true || checkout.chargeOverride === true) add("override_charge");
 
     if (path === "/settings" && isWrite) add("pos_preferences");
@@ -1217,7 +1223,7 @@ async function featurePermissionsForRequest(req) {
             add("apply_non_chargeable_sales");
             add("create_non_chargeable_sales");
         }
-        if (hasDiscount) add("apply_discount");
+        if (requiresApplyDiscount) add("apply_discount");
         if (String(checkout.paymentMode || body.paymentMode || "").toLowerCase() === "split" || (Array.isArray(checkout.payments) && checkout.payments.length > 1)) add("split_bill");
     }
     if (/^\/orders\/\d+\/settle$/.test(path) && method === "POST") {
@@ -1225,7 +1231,7 @@ async function featurePermissionsForRequest(req) {
         if (isNonChargeable) add("apply_non_chargeable_sales");
         if (String(body.paymentMode || body.payment_mode || "").toLowerCase() === "partial" && body.keepOpen !== true) add("close_order_with_balance_amount");
         if (String(body.paymentMode || body.payment_mode || "").toLowerCase() === "split" || (Array.isArray(body.payments) && body.payments.length > 1)) add("split_bill");
-        if (hasDiscount) add("apply_discount");
+        if (requiresApplyDiscount) add("apply_discount");
     }
     if (/^\/orders\/\d+\/cancel$/.test(path) && isWrite) add("cancel_sale");
     if ((path === "/orders" || path.startsWith("/orders/")) && method === "GET" && /^(closed|completed|settled)$/i.test(String(req.query?.status || req.query?.tab || ""))) add("view_closed_orders");
@@ -1237,7 +1243,7 @@ async function featurePermissionsForRequest(req) {
         if (body.status && /void/i.test(String(body.status))) add("void_sale");
         if (body.restoreCancelled === true || body.restore_cancelled === true) add("uncancel_sale");
         if (body.restoreVoided === true || body.restore_voided === true) add("unvoid_sale");
-        if (hasDiscount || body.itemDiscounts || body.item_discounts) add("apply_discount");
+        if (requiresApplyDiscount || body.itemDiscounts || body.item_discounts) add("apply_discount");
         if (body.chargeAdjustmentId || body.charge_amount !== undefined) add("edit_charge");
         const orderId = Number(path.match(/^\/orders\/(\d+)/)?.[1]);
         let state = null;
@@ -3994,11 +4000,10 @@ function d1ItemSignature(items) {
     return JSON.stringify(normalized);
 }
 
-function d1OrderOverrideCapabilities(user) {
+function d1OrderChargeCapabilities(user) {
     const permissions = user?.permissions && typeof user.permissions === "object" ? user.permissions : {};
     const ownerDefaults = user?.is_owner === true && user?.permissions_override === null;
     return {
-        overrideDiscount: ownerDefaults || permissions["pos_feature.override_discount"] === true,
         overrideCharge: ownerDefaults || permissions["pos_feature.override_charge"] === true
     };
 }
@@ -4151,10 +4156,9 @@ app.use("/api", async (req, res, next) => {
         if (route.kind === "create-order") {
             const sourceBody = req.body && typeof req.body === "object" ? req.body : {};
             const checkout = sourceBody.checkout && typeof sourceBody.checkout === "object" ? sourceBody.checkout : null;
-            const overrideCapabilities = d1OrderOverrideCapabilities(req.user);
+            const overrideCapabilities = d1OrderChargeCapabilities(req.user);
             const discountOverride = sourceBody.discountOverride === true || sourceBody.discount_override === true || checkout?.discountOverride === true || checkout?.discount_override === true;
             const chargeOverride = sourceBody.chargeOverride === true || sourceBody.charge_override === true || checkout?.chargeOverride === true || checkout?.charge_override === true;
-            if (discountOverride && !overrideCapabilities.overrideDiscount) return res.status(403).json({ error: "You do not have permission to override discounts." });
             if (chargeOverride && !overrideCapabilities.overrideCharge) return res.status(403).json({ error: "You do not have permission to override charges." });
             const createBody = { ...sourceBody, initialStatus: "Open", status: "Open" };
             if (discountOverride) createBody.discountOverride = true;
@@ -4184,10 +4188,9 @@ app.use("/api", async (req, res, next) => {
                 return res.status(restored.status).json(restored.body);
             }
             const checkout = body.checkout && typeof body.checkout === "object" ? body.checkout : null;
-            const overrideCapabilities = d1OrderOverrideCapabilities(req.user);
+            const overrideCapabilities = d1OrderChargeCapabilities(req.user);
             const discountOverride = body.discountOverride === true || body.discount_override === true || checkout?.discountOverride === true || checkout?.discount_override === true;
             const chargeOverride = body.chargeOverride === true || body.charge_override === true || checkout?.chargeOverride === true || checkout?.charge_override === true;
-            if (discountOverride && !overrideCapabilities.overrideDiscount) return res.status(403).json({ error: "You do not have permission to override discounts." });
             if (chargeOverride && !overrideCapabilities.overrideCharge) return res.status(403).json({ error: "You do not have permission to override charges." });
             const updateBody = { ...body };
             if (discountOverride) updateBody.discountOverride = true;
