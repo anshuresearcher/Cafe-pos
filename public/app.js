@@ -4124,7 +4124,8 @@ async function saveOpenOrder(options = {}) {
     const openOrderStatus=String(openOrderData?.order?.status||"").toLowerCase();
     const isAcceptedQrOrder=Boolean(openOrderId&&isQrTrackedOrder(openOrderData?.order)&&["preparing","ready"].includes(openOrderStatus));
     const hasAddedOrderItems=cart.some(item=>Number(item.quantity||0)>Number(item.savedQuantity||0));
-    const createKotForSave=appSettings.kotEnabled!==false&&hasAddedOrderItems&&(orderKotPrintMode==="save"||isAcceptedQrOrder);
+    const createKotForSave=appSettings.kotEnabled!==false&&hasAddedOrderItems;
+    const autoPrintKotForSave=orderKotPrintMode==="save"||isAcceptedQrOrder;
     if(createKotForSave&&canKitchenReceiveKOTAlerts())primeKOTAlertAudio();
 
     const subtotal = calculateSubtotal();
@@ -4201,7 +4202,7 @@ async function saveOpenOrder(options = {}) {
             if(hasPermission("dashboard","view"))refreshes.push(updateDashboard());
             await Promise.allSettled(refreshes);
             if (manualKotPrint) await printBillingKOTForOrder(result.order.id);
-            else if (createKotForSave) Promise.resolve().then(() => printKOT(result.order.id,undefined,undefined,{auto:true})).catch(error => console.warn("Kitchen ticket print failed:", error));
+            else if (createKotForSave && autoPrintKotForSave) Promise.resolve().then(() => printKOT(result.order.id,undefined,undefined,{auto:true})).catch(error => console.warn("Kitchen ticket print failed:", error));
             return { success: true, orderId: Number(result.order.id) };
         }
 
@@ -7453,14 +7454,14 @@ function runNotificationCatchup(force=false,onlyChannels=null){
     const params=new URLSearchParams({channels:channels.join(",")});
     const addCursor=(name,value)=>{const cursor=value??loadNotificationCursor(name);if(cursor!==null&&cursor!==undefined)params.set(name,cursor);};
     if(channels.includes("service"))addCursor("serviceAfterId",posQrServiceRequestCursor);
-    if(channels.includes("orders")){addCursor("orderAfterId",posQrOrderAlertCursor);addCursor("orderAfterActivityId",posQrOrderActivityCursor);}
+    if(channels.includes("orders")){addCursor("orderAfterId",posQrOrderAlertCursor);addCursor("orderAfterActivityId",posQrOrderActivityCursor);addCursor("newOrderAfterId",posOrderNotificationCursor);}
     if(channels.includes("kitchen")){addCursor("kotAfterId",kotNotificationCursor);addCursor("kotAfterActivityId",kotActivityNotificationCursor);}
     apiWithTimeout("/notifications/catchup?"+params.toString(),15000,{cache:"no-store"}).then(async result=>{
         const currentSessionKey=[authToken,currentUser?.id,currentUser?.business_id,currentDevice?.device_id].map(value=>String(value||"")).join(":");
         if(generation!==notificationCatchupGeneration||sessionKey!==currentSessionKey)return;
         const sessionStillCurrent=()=>generation===notificationCatchupGeneration&&sessionKey===[authToken,currentUser?.id,currentUser?.business_id,currentDevice?.device_id].map(value=>String(value||"")).join(":");
         if(result?.service){await pollQrTableServiceAlerts(true,result.service);if(!sessionStillCurrent())return;}
-        if(result?.qrOrders){await pollPOSQrOrderAlerts(true,result.qrOrders);if(!sessionStillCurrent())return;}
+        if(result?.qrOrders){await pollPOSQrOrderAlerts(true,result.qrOrders);if(!sessionStillCurrent())return;if(result.qrOrders.posOrders)handlePOSOrderNotifications(result.qrOrders.posOrders);}
         if(result?.kot){await pollKOTAlerts(true,result.kot);if(!sessionStillCurrent())return;}
         notificationLastCatchupAt=Date.now();
     }).catch(error=>{
@@ -7885,6 +7886,19 @@ async function openOrderKOTView(orderId = window.selectedOrderId){
 function closeOrderKOTView(){
     const modal = document.getElementById("orderKOTViewModal");
     if (modal) modal.style.display = "none";
+}
+
+async function printAllOrderKOT(orderId){
+    const id=Number(orderId);
+    if(!Number.isSafeInteger(id)||id<=0)return;
+    const button=document.getElementById("orderKOTPrintAllButton");
+    if(button)button.disabled=true;
+    try{
+        await printBillingKOTForOrder(id);
+        if(document.getElementById("orderKOTViewModal")?.style.display==="flex")await openOrderKOTView(id);
+    }finally{
+        if(button)button.disabled=false;
+    }
 }
 
 async function reprintKOTGroup(orderId, groupId, ticketNumber){
@@ -13731,6 +13745,7 @@ function stopQrTableServiceAlerts(){
 }
 let posQrOrderAlertCursor=null;
 let posQrOrderActivityCursor=null;
+let posOrderNotificationCursor=null;
 let posQrOrderAlertTimer=null;
 let posQrOrderAlertBusy=false;
 let lastQrOrderFallbackRefreshAt=0;
@@ -13783,6 +13798,39 @@ function showQROrderArrivalToast(arrivals,accepted=false,itemsAdded=false){
     toast.classList.add("show");
     clearTimeout(toast._hideTimer);
     toast._hideTimer=setTimeout(()=>toast.classList.remove("show"),12000);
+}
+function showPOSOrderArrivalToast(arrivals){
+    const items=Array.isArray(arrivals)?arrivals:[];
+    if(!items.length||appSettings.enableNotifications===false)return;
+    let toast=document.getElementById("posOrderArrivalToast");
+    if(!toast){toast=document.createElement("div");toast.id="posOrderArrivalToast";toast.className="qr-order-arrival-toast";toast.setAttribute("role","status");toast.setAttribute("aria-live","polite");document.body.appendChild(toast);}
+    const first=items[0];
+    const table=first.table_number?" · Table "+first.table_number:"";
+    const detail=items.length===1?(first.order_number||"POS order")+table:items.length+" new POS orders have arrived";
+    const canViewOrders=hasPermission("orders","view");
+    const title=items.length===1?"New POS order received":"New POS orders received";
+    toast.innerHTML='<span class="qr-order-arrival-icon" aria-hidden="true">▦</span><span class="qr-order-arrival-copy"><strong>'+title+'</strong><span>'+esc(detail)+'</span></span><button type="button" class="qr-order-arrival-view">'+(canViewOrders?"View orders":"Open kitchen")+'</button><button type="button" class="qr-order-arrival-close" aria-label="Dismiss notification">×</button>';
+    toast.querySelector(".qr-order-arrival-view")?.addEventListener("click",()=>{if(canViewOrders){showPage("orders");updateOrdersTable(true,false);}else{showPage("kitchen");loadKOT(false);}toast.classList.remove("show");});
+    toast.querySelector(".qr-order-arrival-close")?.addEventListener("click",()=>toast.classList.remove("show"));
+    toast.classList.add("show");clearTimeout(toast._hideTimer);toast._hideTimer=setTimeout(()=>toast.classList.remove("show"),12000);
+}
+function handlePOSOrderNotifications(result){
+    if(!result||!currentUser)return;
+    if(posOrderNotificationCursor===null)posOrderNotificationCursor=loadNotificationCursor("pos-orders");
+    const latestOrderId=Math.max(0,Number(result.latestOrderId)||0);
+    const responseCursor=Math.max(0,Number(result.cursorOrderId??latestOrderId)||0);
+    const orders=Array.isArray(result.orders)?result.orders:[];
+    const firstRun=posOrderNotificationCursor===null;
+    const backendCursorReset=!firstRun&&latestOrderId<posOrderNotificationCursor;
+    const newOrders=(firstRun||backendCursorReset)?[]:orders.filter(order=>Number(order.id)>posOrderNotificationCursor);
+    posOrderNotificationCursor=(firstRun||backendCursorReset)?responseCursor:Math.max(posOrderNotificationCursor,responseCursor);
+    saveNotificationCursor("pos-orders",posOrderNotificationCursor);
+    if(newOrders.length&&appSettings.enableNotifications!==false){
+        playPOSQrOrderAlertSound();showPOSOrderArrivalToast(newOrders);
+        newOrders.forEach(order=>notifyDesktopIncomingOrder(order,"pos-order:"+Number(order.id)));
+        if(hasPermission("orders","view")&&document.getElementById("orders")?.classList.contains("active-page"))updateOrdersTable(true,false);
+    }
+    if(result.hasMore)runNotificationCatchup(true,["orders"]);
 }
 async function pollPOSQrOrderAlerts(force=false,suppliedResult=undefined){
     if(!currentUser){stopPOSQrOrderAlerts();return;}
@@ -13843,6 +13891,7 @@ function startPOSQrOrderAlerts(){
     if(posQrOrderAlertTimer){clearInterval(posQrOrderAlertTimer);posQrOrderAlertTimer=null;}
     posQrOrderAlertCursor=loadNotificationCursor("qr-orders");
     posQrOrderActivityCursor=loadNotificationCursor("qr-orders-activity");
+    posOrderNotificationCursor=loadNotificationCursor("pos-orders");
     if(!currentUser||(!hasPermission("orders","view")&&!hasPermission("kitchen","view")))return;
     if(!window.__qrKitchenAlertAudioUnlockListener){
         // Chromium can suspend an audio context after a tab sleeps. Keep this
@@ -13856,6 +13905,7 @@ function startPOSQrOrderAlerts(){
 function stopPOSQrOrderAlerts(){
     if(posQrOrderAlertTimer){clearInterval(posQrOrderAlertTimer);posQrOrderAlertTimer=null;}
     posQrOrderAlertCursor=null;
+    posOrderNotificationCursor=null;
 }
 if(!window.__qrOrderRefreshTimer){
     window.__qrOrderRefreshTimer=setInterval(()=>{
