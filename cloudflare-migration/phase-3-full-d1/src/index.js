@@ -1876,10 +1876,13 @@ async function handleKotNotifications(url, env, businessId) {
 async function handleQrOrderNotifications(url, env, businessId) {
   const rawAfterId = url.searchParams.get("afterId");
   const rawAfterActivityId = url.searchParams.get("afterActivityId");
+  const rawAfterPosOrderId = url.searchParams.get("newOrderAfterId");
   const afterId = rawAfterId === null ? null : Number(rawAfterId);
   const afterActivityId = rawAfterActivityId === null ? null : Number(rawAfterActivityId);
+  const afterPosOrderId = rawAfterPosOrderId === null ? null : Number(rawAfterPosOrderId);
   if (afterId !== null && (!Number.isSafeInteger(afterId) || afterId < 0)) return json({ error: "Invalid order cursor" }, 400);
   if (afterActivityId !== null && (!Number.isSafeInteger(afterActivityId) || afterActivityId < 0)) return json({ error: "Invalid order update cursor" }, 400);
+  if (afterPosOrderId !== null && (!Number.isSafeInteger(afterPosOrderId) || afterPosOrderId < 0)) return json({ error: "Invalid POS order cursor" }, 400);
   const latest = await env.DB.prepare(
     "SELECT (SELECT COALESCE(MAX(id), 0) FROM orders WHERE business_id = ?) AS latest_order_id, " +
     "(SELECT COALESCE(MAX(id), 0) FROM order_activity WHERE business_id = ?) AS latest_activity_id"
@@ -1896,6 +1899,13 @@ async function handleQrOrderNotifications(url, env, businessId) {
         "AND (public_tracking_token IS NOT NULL OR order_number LIKE 'QR-%') ORDER BY id LIMIT 101"
       ).bind(businessId, afterId).all()).results || []
       : [];
+  const posOrderBatch = afterPosOrderId === null ? []
+    : Number(latest?.latest_order_id || 0) > afterPosOrderId
+      ? (await env.DB.prepare(
+        "SELECT id, order_number, table_number, total, created_at, order_type FROM orders WHERE business_id = ? AND id > ? " +
+        "AND public_tracking_token IS NULL AND COALESCE(UPPER(order_number), '') NOT LIKE 'QR-%' ORDER BY id LIMIT 101"
+      ).bind(businessId, afterPosOrderId).all()).results || []
+      : [];
   const activityBatch = afterActivityId === null ? [] : (await env.DB.prepare(
     "SELECT a.id AS activity_id, a.event_type, o.id, o.order_number, o.table_number, o.total, o.status, o.updated_at, o.public_tracking_token " +
     "FROM order_activity a JOIN orders o ON o.id = a.order_id AND o.business_id = a.business_id " +
@@ -1904,6 +1914,7 @@ async function handleQrOrderNotifications(url, env, businessId) {
     "AND (o.public_tracking_token IS NOT NULL OR o.order_number LIKE 'QR-%') ORDER BY a.id LIMIT 101"
   ).bind(businessId, afterActivityId).all()).results || [];
   const newOrders = orderBatch.slice(0, 100);
+  const newPosOrders = posOrderBatch.slice(0, 100);
   const activityRows = activityBatch.slice(0, 100);
   const updatesByOrder = new Map();
   const statusByOrder = new Map();
@@ -1920,6 +1931,12 @@ async function handleQrOrderNotifications(url, env, businessId) {
   const latestOrderId = Number(latest?.latest_order_id || 0);
   const latestActivityId = Number(latest?.latest_activity_id || 0);
   return json({ latestOrderId, latestActivityId,
+    posOrders: {
+      latestOrderId,
+      cursorOrderId: posOrderBatch.length > 100 ? Number(newPosOrders.at(-1)?.id || afterPosOrderId || 0) : latestOrderId,
+      hasMore: posOrderBatch.length > 100,
+      orders: newPosOrders.map((row) => ({ ...row, id: Number(row.id), total: Number(row.total || 0) })),
+    },
     cursorOrderId: orderBatch.length > 100 ? Number(newOrders.at(-1)?.id || afterId || 0) : latestOrderId,
     cursorActivityId: activityBatch.length > 100 ? Number(activityRows.at(-1)?.activity_id || afterActivityId || 0) : latestActivityId,
     orders: newOrders.map((row) => ({ ...row, id: Number(row.id), total: Number(row.total || 0) })),
@@ -1983,7 +2000,7 @@ async function handleNotificationCatchup(url, env, businessId, bridgeClaims) {
   const channelUrl = (cursorMap) => {
     const channel = new URL(url.toString());
     channel.searchParams.delete("channels");
-    for (const key of ["afterId", "afterActivityId"]) channel.searchParams.delete(key);
+    for (const key of ["afterId", "afterActivityId", "newOrderAfterId"]) channel.searchParams.delete(key);
     for (const [target, source] of Object.entries(cursorMap)) {
       const value = url.searchParams.get(source);
       if (value !== null) channel.searchParams.set(target, value);
@@ -1996,7 +2013,7 @@ async function handleNotificationCatchup(url, env, businessId, bridgeClaims) {
     result[key] = body;
   };
   if (selected.has("service")) tasks.push(handleQrServiceRequests(channelUrl({ afterId: "serviceAfterId" }), env, businessId).then((response) => readChannel(response, "service")));
-  if (selected.has("orders")) tasks.push(handleQrOrderNotifications(channelUrl({ afterId: "orderAfterId", afterActivityId: "orderAfterActivityId" }), env, businessId).then((response) => readChannel(response, "qrOrders")));
+  if (selected.has("orders")) tasks.push(handleQrOrderNotifications(channelUrl({ afterId: "orderAfterId", afterActivityId: "orderAfterActivityId", newOrderAfterId: "newOrderAfterId" }), env, businessId).then((response) => readChannel(response, "qrOrders")));
   if (selected.has("kitchen")) tasks.push(handleKotNotifications(channelUrl({ afterId: "kotAfterId", afterActivityId: "kotAfterActivityId" }), env, businessId).then((response) => readChannel(response, "kot")));
   try { await Promise.all(tasks); }
   catch (error) { return json({ error: error.message || "Could not read notification updates." }, error.status || 500); }
@@ -2209,6 +2226,43 @@ function qrPublicPromotions(settings, channelKey) {
   }));
 }
 
+function publicQrOrderRealtimeUrl(request, token, orderId, trackingToken) {
+  const url = new URL(request.url);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  url.pathname = `/public-menu/${encodeURIComponent(token)}/orders/${encodeURIComponent(String(orderId))}/realtime`;
+  url.search = "";
+  url.searchParams.set("tracking", String(trackingToken || ""));
+  url.hash = "";
+  return url.toString();
+}
+
+async function handlePublicQrOrderSocket(request, env, businessId, orderId) {
+  if (request.method !== "GET" || request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return json({ error: "A WebSocket connection is required" }, 426);
+  if (!env.NOTIFICATION_ROOM) return json({ error: "Live order updates are not configured" }, 503);
+  const trackingToken = String(new URL(request.url).searchParams.get("tracking") || "");
+  if (!Number.isSafeInteger(orderId) || orderId <= 0 || !/^[a-f0-9]{48}$/i.test(trackingToken)) return json({ error: "Order not found" }, 404);
+  const order = await env.DB.prepare(
+    "SELECT id FROM orders WHERE business_id = ? AND id = ? AND public_tracking_token = ? LIMIT 1"
+  ).bind(businessId, orderId, trackingToken).first();
+  if (!order) return json({ error: "Order not found" }, 404);
+  const origin = String(request.headers.get("Origin") || "");
+  try {
+    const originUrl = new URL(origin);
+    if (originUrl.protocol !== "https:" && !["localhost", "127.0.0.1"].includes(originUrl.hostname)) return json({ error: "The order update connection must use HTTPS" }, 403);
+  } catch { return json({ error: "Invalid order update origin" }, 403); }
+  const stub = env.NOTIFICATION_ROOM.get(env.NOTIFICATION_ROOM.idFromName(`business:${businessId}`));
+  return stub.fetch(new Request("https://notification-room.internal/connect-public-order", {
+    method: "GET",
+    headers: {
+      Upgrade: "websocket",
+      "Sec-WebSocket-Protocol": "slash-pos-qr-v1",
+      Origin: origin,
+      "X-Notification-Business-ID": String(businessId),
+      "X-Public-QR-Order-ID": String(orderId),
+    },
+  }));
+}
+
 async function handlePublicMenuRequest(request, env, token, suffix = "") {
   const headers = { "X-D1-Staging-Token": "known" };
   if (!/^[a-f0-9]{48}$/i.test(token)) return json({ error: "Menu not found" }, 404);
@@ -2286,6 +2340,68 @@ async function handlePublicMenuRequest(request, env, token, suffix = "") {
     }
   }
 
+  if (suffix === "orders" && request.method === "POST") {
+    try {
+      const raw = await request.text();
+      if (raw.length > 65536) return json({ error: "Invalid order request" }, 400, headers);
+      const body = JSON.parse(raw || "{}");
+      const url = new URL(request.url);
+      const coordinatorResponse = await coordinatedPublicQrOrder(env, businessId, token, {
+        ...body,
+        linkTableNumber: String(url.searchParams.get("table") || "").trim(),
+      });
+      const payload = await coordinatorResponse.json().catch(() => ({ error: "Could not place the QR order." }));
+      if (coordinatorResponse.ok && payload?.success && payload.orderId && payload.trackingToken) {
+        payload.realtimeUrl = publicQrOrderRealtimeUrl(request, token, payload.orderId, payload.trackingToken);
+      }
+      return json(payload, coordinatorResponse.status, headers);
+    } catch {
+      return json({ error: "Could not place the QR order." }, 400, headers);
+    }
+  }
+
+  const realtimeOrderMatch = suffix.match(/^orders\/(\d+)\/realtime$/);
+  if (realtimeOrderMatch && request.method === "GET") {
+    return handlePublicQrOrderSocket(request, env, businessId, Number(realtimeOrderMatch[1]));
+  }
+
+  const feedbackOrderMatch = suffix.match(/^orders\/(\d+)\/feedback$/);
+  if (feedbackOrderMatch && request.method === "POST") {
+    if (String(env.D1_STAGING_PUBLIC_QR_ORDER_WRITES_ENABLED || "").toLowerCase() !== "true") return json({ error: "QR feedback writes are disabled in this D1 environment." }, 503, headers);
+    try {
+      const raw = await request.text();
+      if (raw.length > 8192) return json({ error: "Feedback is too long." }, 400, headers);
+      const body = JSON.parse(raw || "{}");
+      const orderId = Number(feedbackOrderMatch[1]);
+      const trackingToken = String(new URL(request.url).searchParams.get("tracking") || "");
+      if (!Number.isSafeInteger(orderId) || orderId <= 0 || !/^[a-f0-9]{48}$/i.test(trackingToken)) return json({ error: "Order not found." }, 404, headers);
+      const rating = Number(body.rating);
+      if (!Number.isInteger(rating) || rating < 1 || rating > 5) return json({ error: "Choose a rating from 1 to 5." }, 400, headers);
+      const allowedCategories = new Set(["food", "service", "waiting_time", "order_accuracy", "ambience", "value"]);
+      const categories = [...new Set((Array.isArray(body.categories) ? body.categories : []).map((value) => String(value || "").trim()).filter((value) => allowedCategories.has(value)))].slice(0, 5);
+      const followUp = String(body.followUp || "").trim().slice(0, 500);
+      const comment = String(body.comment || "").trim().slice(0, 1000);
+      const order = await env.DB.prepare(
+        "SELECT id, status FROM orders WHERE business_id = ? AND id = ? AND public_tracking_token = ? LIMIT 1"
+      ).bind(businessId, orderId, trackingToken).first();
+      if (!order) return json({ error: "Order not found." }, 404, headers);
+      if (String(order.status || "").toLowerCase() !== "completed") return json({ error: "Feedback will be available when the cafe marks this order complete." }, 409, headers);
+      const insertResult = await env.DB.prepare(
+        "INSERT INTO qr_order_feedback (business_id, order_id, rating, categories_json, follow_up, comment) " +
+        "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (business_id, order_id) DO NOTHING"
+      ).bind(businessId, orderId, rating, JSON.stringify(categories), followUp, comment).run();
+      const saved = await env.DB.prepare(
+        "SELECT rating, categories_json, follow_up, comment, created_at FROM qr_order_feedback WHERE business_id = ? AND order_id = ? LIMIT 1"
+      ).bind(businessId, orderId).first();
+      if (!saved) return json({ error: "Could not save your feedback. Please try again." }, 500, headers);
+      return json({ success: true, alreadySubmitted: Number(insertResult?.meta?.changes || 0) === 0,
+        feedback: { state: "submitted", rating: Number(saved.rating), categories: parseJsonField(saved.categories_json, []),
+          followUp: String(saved.follow_up || ""), comment: String(saved.comment || ""), submittedAt: saved.created_at } }, 201, headers);
+    } catch {
+      return json({ error: "Could not save your feedback. Please try again." }, 400, headers);
+    }
+  }
+
   if (suffix === "orders/statuses" && request.method === "POST") {
     try {
       const raw = await request.text();
@@ -2313,23 +2429,6 @@ async function handlePublicMenuRequest(request, env, token, suffix = "") {
     }
   }
 
-  if (suffix === "orders" && request.method === "POST") {
-    try {
-      const raw = await request.text();
-      if (raw.length > 65536) return json({ error: "Invalid order request" }, 400, headers);
-      const body = JSON.parse(raw || "{}");
-      const url = new URL(request.url);
-      const coordinatorResponse = await coordinatedPublicQrOrder(env, businessId, token, {
-        ...body,
-        linkTableNumber: String(url.searchParams.get("table") || "").trim(),
-      });
-      const payload = await coordinatorResponse.json().catch(() => ({ error: "Could not place the QR order." }));
-      return json(payload, coordinatorResponse.status, headers);
-    } catch {
-      return json({ error: "Could not place the QR order." }, 400, headers);
-    }
-  }
-
   const publicOrderMatch = suffix.match(/^orders\/(\d+)$/);
   if (publicOrderMatch && request.method === "GET") {
     const orderId = Number(publicOrderMatch[1]);
@@ -2344,8 +2443,15 @@ async function handlePublicMenuRequest(request, env, token, suffix = "") {
       "WHERE o.business_id = ? AND o.id = ? AND o.public_tracking_token = ? LIMIT 1"
     ).bind(businessId, orderId, trackingToken).first();
     if (!order) return json({ error: "Order not found" }, 404, headers);
-    const items = await env.DB.prepare("SELECT item_name, quantity, price, line_total, options FROM order_items WHERE business_id = ? AND order_id = ? ORDER BY id").bind(businessId, orderId).all();
-    return json({ order: { ...order, is_paid: Boolean(order.is_paid), items: (items.results || []).map((item) => ({ ...item, options: parseJsonField(item.options, []) })) } }, 200, headers);
+    const [items, feedbackRow] = await Promise.all([
+      env.DB.prepare("SELECT item_name, quantity, price, line_total, options FROM order_items WHERE business_id = ? AND order_id = ? ORDER BY id").bind(businessId, orderId).all(),
+      env.DB.prepare("SELECT rating, categories_json, follow_up, comment, created_at FROM qr_order_feedback WHERE business_id = ? AND order_id = ? LIMIT 1").bind(businessId, orderId).first(),
+    ]);
+    const completed = String(order.status || "").toLowerCase() === "completed";
+    const feedback = feedbackRow
+      ? { state: "submitted", rating: Number(feedbackRow.rating), categories: parseJsonField(feedbackRow.categories_json, []), followUp: String(feedbackRow.follow_up || ""), comment: String(feedbackRow.comment || ""), submittedAt: feedbackRow.created_at }
+      : { state: completed ? "available" : "waiting" };
+    return json({ realtimeUrl: publicQrOrderRealtimeUrl(request, token, orderId, trackingToken), order: { ...order, is_paid: Boolean(order.is_paid), feedback, items: (items.results || []).map((item) => ({ ...item, options: parseJsonField(item.options, []) })) } }, 200, headers);
   }
 
   if (suffix === "analytics" && request.method === "POST") {
@@ -2774,7 +2880,7 @@ async function handle(request, env) {
   if (publicImageMatch && request.method === "GET") return serveR2Image(request, env, publicImageMatch);
 
   if (!env.DB) return json({ error: "D1 database binding is not configured" }, 503);
-  const publicMenuMatch = path.match(/^\/public-menu\/([a-f0-9]{48})(?:\/(analytics|manifest|service-requests|route-status|push-config|push-subscriptions|orders|orders\/statuses|orders\/\d+))?$/i);
+  const publicMenuMatch = path.match(/^\/public-menu\/([a-f0-9]{48})(?:\/(analytics|manifest|service-requests|route-status|push-config|push-subscriptions|orders|orders\/statuses|orders\/\d+(?:\/realtime|\/feedback)?))?$/i);
   if (publicMenuMatch) return handlePublicMenuRequest(request, env, publicMenuMatch[1], publicMenuMatch[2] || "");
   if (!path.startsWith("/v1/")) return json({ error: "Not found" }, 404);
   if (path === "/v1/pos/realtime") return handleNotificationSocket(request, env);
@@ -2883,7 +2989,7 @@ async function handle(request, env) {
   const reservationsPath = path === "/v1/pos/reservations" || /^\/v1\/pos\/reservations\/\d+\/status$/.test(path);
   const reservationsWrite = reservationsPath && ["POST", "PUT"].includes(request.method);
   const reservationScope = request.method === "POST" ? "reservations.create" : request.method === "PUT" ? "reservations.edit" : "reservations.view";
-  const reportsPath = /^\/v1\/pos\/reports\/(?:summary|payments|best-items|category|order-type|daily|gst|sale-items-by-transaction|qr-menu-analytics|order-activity|kitchen-prep-times|sales-audit|order-categories|sales-summary|advanced)$/.test(path);
+  const reportsPath = /^\/v1\/pos\/reports\/(?:summary|payments|best-items|category|order-type|daily|gst|sale-items-by-transaction|qr-menu-analytics|qr-feedback|order-activity|kitchen-prep-times|sales-audit|order-categories|sales-summary|advanced)$/.test(path);
   const dashboardPath = path === "/v1/pos/dashboard/stats" && request.method === "GET";
   const invoicesPath = path === "/v1/pos/invoices" || /^\/v1\/pos\/invoices\/(?:order\/)?\d+$/.test(path);
   const invoicesCreate = path === "/v1/pos/invoices" && request.method === "POST";
@@ -3295,6 +3401,10 @@ async function handle(request, env) {
       "SELECT o.id, o.business_id, o.order_number, o.order_type, o.table_number, o.subtotal, o.gst, o.total, " +
       "o.payment_method, o.status, o.created_at, o.updated_at, o.customer_id, o.discount, o.service_charge, " +
       "o.pax, o.sales_channel_key, o.sales_channel_name, o.bill_printed_at, o.notes, o.non_chargeable_reason, " +
+      (scope === "my-orders" ?
+        "(SELECT json_group_array(json_object('name', preview.item_name, 'quantity', preview.quantity)) " +
+        "FROM (SELECT oi.item_name, oi.quantity FROM order_items oi WHERE oi.business_id = o.business_id " +
+        "AND oi.order_id = o.id ORDER BY oi.id LIMIT 4) preview) AS item_preview, " : "") +
       "o.cancellation_reason, o.cancelled_at, c.name AS customer_name, c.phone AS customer_phone, " +
       "COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.order_id = o.id AND p.business_id = o.business_id AND p.payment_status = 'Success'), 0) AS amount_collected, " +
       "CASE WHEN LOWER(COALESCE(o.payment_method, '')) LIKE '%non-chargeable%' THEN 0 " +
@@ -3306,7 +3416,8 @@ async function handle(request, env) {
     return pagedJson(result.results || [], page, (row) => {
       const amountCollected = Number(row.amount_collected || 0);
       const amountDue = Number(row.amount_due || 0);
-      return { ...row, amount_collected: amountCollected, amount_due: amountDue, is_paid: amountDue <= 0.009 };
+      return { ...row, ...(scope === "my-orders" ? { item_preview: parseJsonField(row.item_preview, []) } : {}),
+        amount_collected: amountCollected, amount_due: amountDue, is_paid: amountDue <= 0.009 };
     });
   }
 
@@ -3701,6 +3812,20 @@ export class NotificationRoom {
       server.serializeAttachment({ businessId, userId, deviceId, eventTypes: [...new Set(eventTypes)] });
       return new Response(null, { status: 101, webSocket: client, headers: { "Sec-WebSocket-Protocol": "slash-pos-v1" } });
     }
+    if (path === "/connect-public-order" && request.method === "GET") {
+      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return json({ error: "WebSocket upgrade required" }, 426);
+      const businessId = Number(request.headers.get("X-Notification-Business-ID"));
+      const orderId = Number(request.headers.get("X-Public-QR-Order-ID"));
+      if (!Number.isSafeInteger(businessId) || businessId <= 0 || !Number.isSafeInteger(orderId) || orderId <= 0) {
+        return json({ error: "Invalid public order connection" }, 403);
+      }
+      const pair = new WebSocketPair();
+      const client = pair[0];
+      const server = pair[1];
+      this.state.acceptWebSocket(server);
+      server.serializeAttachment({ businessId, publicQrOrderId: orderId });
+      return new Response(null, { status: 101, webSocket: client, headers: { "Sec-WebSocket-Protocol": "slash-pos-qr-v1" } });
+    }
     if (path === "/publish" && request.method === "POST") {
       let event;
       try { event = await request.json(); } catch { return json({ error: "Invalid notification event" }, 400); }
@@ -3714,8 +3839,14 @@ export class NotificationRoom {
       for (const socket of this.state.getWebSockets()) {
         try {
           const attachment = socket.deserializeAttachment() || {};
-          if (Number(attachment.businessId) !== businessId || !(attachment.eventTypes || []).some((value) => channels.includes(value))) continue;
-          socket.send(message);
+          if (Number(attachment.businessId) !== businessId) continue;
+          if (Number(attachment.publicQrOrderId) > 0) {
+            if (Number(event.entityId) !== Number(attachment.publicQrOrderId) || !channels.includes("orders")) continue;
+            socket.send(JSON.stringify({ type: "qr_order_event", orderId: Number(attachment.publicQrOrderId), eventType: String(event.eventType || "change").slice(0, 64), createdAt: event.createdAt || new Date().toISOString() }));
+          } else {
+            if (!(attachment.eventTypes || []).some((value) => channels.includes(value))) continue;
+            socket.send(message);
+          }
           delivered++;
         } catch (_) {}
       }

@@ -1,6 +1,7 @@
 {
   "name": "slash-pos",
   "version": "1.0.0",
+  "shortVersionWindows": "1.0.0.6",
   "private": true,
   "description": "Slash point of sale web and Windows desktop app",
   "author": "Slash",
@@ -28,11 +29,12 @@
     "pngjs": "^7.0.0"
   },
   "build": {
+    "buildVersion": "1.0.0.6",
     "appId": "com.cafepilot.pos",
     "productName": "Slash POS",
     "asar": true,
     "directories": {
-      "output": "desktop-dist"
+      "output": "desktop-dist/1.0.0.6"
     },
     "files": [
       "desktop/**/*",
@@ -50,6 +52,7 @@
     ],
     "win": {
       "icon": "desktop/assets/cafe-pilot-icon.ico",
+      "artifactName": "Slash POS Setup 1.0.0.6.${ext}",
       "target": [
         {
           "target": "nsis",

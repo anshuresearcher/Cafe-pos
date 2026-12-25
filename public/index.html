@@ -540,6 +540,89 @@
 
             </div>
 
+            <section id="qrMenuAnalyticsDashboard" class="dashboard-box qr-menu-analytics-dashboard" hidden aria-labelledby="qrMenuAnalyticsDashboardTitle">
+                <div class="qr-menu-analytics-header">
+                    <div>
+                        <span class="module-eyebrow">GUEST QR · LAST 30 DAYS</span>
+                        <h3 id="qrMenuAnalyticsDashboardTitle">QR menu analytics</h3>
+                        <p>See how guests move from menu views to orders and which QR items sell most.</p>
+                    </div>
+                    <button id="qrMenuAnalyticsRefresh" type="button" class="table-action-btn" onclick="loadQrMenuAnalyticsDashboard(true)">Refresh analytics</button>
+                </div>
+                <p id="qrMenuAnalyticsStatus" class="qr-menu-analytics-status" role="status" aria-live="polite">Open Dashboard to load QR activity.</p>
+                <div class="qr-menu-analytics-kpis" aria-live="polite">
+                    <article><span>Menu views</span><strong id="qrMenuAnalyticsViews">—</strong></article>
+                    <article><span>Unique visitors</span><strong id="qrMenuAnalyticsVisitors">—</strong></article>
+                    <article><span>Carts started</span><strong id="qrMenuAnalyticsCarts">—</strong></article>
+                    <article><span>Checkout starts</span><strong id="qrMenuAnalyticsCheckouts">—</strong></article>
+                    <article><span>QR orders</span><strong id="qrMenuAnalyticsOrders">—</strong></article>
+                    <article><span>Abandoned carts</span><strong id="qrMenuAnalyticsAbandoned">—</strong></article>
+                    <article><span>Visitor conversion</span><strong id="qrMenuAnalyticsConversion">—</strong></article>
+                </div>
+                <div class="qr-menu-analytics-chart-grid">
+                    <section class="qr-menu-analytics-chart-card" aria-labelledby="qrAnalyticsFunnelTitle">
+                        <div class="qr-menu-analytics-chart-heading"><h4 id="qrAnalyticsFunnelTitle">Guest activity funnel</h4><span>Counts · 30 days</span></div>
+                        <div id="qrMenuAnalyticsFunnel" class="qr-menu-analytics-funnel"><p>Load analytics to see guest activity.</p></div>
+                    </section>
+                    <section class="qr-menu-analytics-chart-card" aria-labelledby="qrAnalyticsPopularTitle">
+                        <div class="qr-menu-analytics-chart-heading"><h4 id="qrAnalyticsPopularTitle">Popular QR menu items</h4><span>Quantity sold · 30 days</span></div>
+                        <div id="qrMenuAnalyticsPopular" class="qr-menu-analytics-popular"><p>Load analytics to see popular items.</p></div>
+                    </section>
+                </div>
+            </section>
+
+            <section id="qrFeedbackDashboard" class="dashboard-box qr-feedback-dashboard" hidden aria-labelledby="qrFeedbackDashboardTitle">
+                <div class="qr-feedback-dashboard-header">
+                    <div>
+                        <span class="module-eyebrow">TABLE QR · CUSTOMER VOICE</span>
+                        <h3 id="qrFeedbackDashboardTitle">QR order feedback</h3>
+                        <p>Review ratings and comments customers left after completed QR orders.</p>
+                    </div>
+                    <div class="qr-feedback-dashboard-actions">
+                        <label for="qrFeedbackRange">Date range</label>
+                        <select id="qrFeedbackRange" onchange="toggleQrFeedbackCustomDates()">
+                            <option value="month" selected>This month</option>
+                            <option value="week">This week</option>
+                            <option value="today">Today</option>
+                            <option value="custom">Custom range</option>
+                        </select>
+                        <span id="qrFeedbackCustomDates" class="qr-feedback-custom-dates" hidden>
+                            <input id="qrFeedbackFrom" type="date" aria-label="Feedback from date">
+                            <input id="qrFeedbackTo" type="date" aria-label="Feedback to date">
+                        </span>
+                        <button type="button" class="table-action-btn" onclick="refreshQrFeedbackDashboard()">Refresh</button>
+                    </div>
+                </div>
+                <p id="qrFeedbackDashboardStatus" class="qr-feedback-dashboard-status" role="status" aria-live="polite">Open Dashboard to load feedback for this period.</p>
+                <div id="qrFeedbackDashboardMetrics" class="qr-feedback-metric-grid" aria-live="polite">
+                    <div class="qr-feedback-metric"><span>Responses</span><strong>—</strong></div>
+                    <div class="qr-feedback-metric"><span>Average rating</span><strong>—</strong></div>
+                    <div class="qr-feedback-metric"><span>4–5 star share</span><strong>—</strong></div>
+                </div>
+                <div class="qr-feedback-analysis-grid">
+                    <section class="qr-feedback-analysis-card" aria-labelledby="qrFeedbackRatingsTitle">
+                        <h4 id="qrFeedbackRatingsTitle">Rating breakdown</h4>
+                        <div id="qrFeedbackRatingBreakdown" class="qr-feedback-rating-breakdown"><p>Load a date range to see ratings.</p></div>
+                    </section>
+                    <section class="qr-feedback-analysis-card" aria-labelledby="qrFeedbackTopicsTitle">
+                        <h4 id="qrFeedbackTopicsTitle">Topics customers selected</h4>
+                        <div id="qrFeedbackTopics" class="qr-feedback-topics"><p>Load a date range to see topics.</p></div>
+                    </section>
+                </div>
+                <div class="qr-feedback-detail-toolbar">
+                    <div><strong>Written feedback</strong><small>Customer names and mobile numbers are not shown here.</small></div>
+                    <button id="qrFeedbackDetailsToggle" type="button" class="table-action-btn" aria-expanded="false" onclick="toggleQrFeedbackDetails()">Show feedback</button>
+                </div>
+                <section id="qrFeedbackDetails" class="qr-feedback-details" hidden aria-label="QR customer feedback entries">
+                    <div id="qrFeedbackEntries" class="qr-feedback-entries"><p>Choose “Show feedback” to load entries.</p></div>
+                    <div class="qr-feedback-pagination">
+                        <button id="qrFeedbackPrevious" type="button" class="table-action-btn" onclick="loadQrFeedbackDetails(qrFeedbackDetailsPage - 1)" disabled>Previous</button>
+                        <span id="qrFeedbackPageLabel">Page 1</span>
+                        <button id="qrFeedbackNext" type="button" class="table-action-btn" onclick="loadQrFeedbackDetails(qrFeedbackDetailsPage + 1)" disabled>Next</button>
+                    </div>
+                </section>
+            </section>
+
 
         </section>
 
@@ -561,7 +644,7 @@
                     <div class="billing-top-actions">
                         <label class="pos-sale-channel"><span>Sale channel</span><select id="billingSaleChannel" onchange="selectBillingSaleChannel(this.value)" aria-label="Sale channel"></select></label>
                         <div class="billing-search-wrap">
-                            <span>🔎</span><input id="billingMenuSearch" type="search" placeholder="Search menu items…" oninput="filterBillingMenu(this.value)">
+                            <svg class="billing-search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg><input id="billingMenuSearch" type="search" placeholder="Search menu items…" oninput="filterBillingMenu(this.value)">
                         </div>
                         <div class="billing-menu-view-switcher" role="group" aria-label="Menu display mode">
                             <button type="button" class="billing-menu-view-btn is-active" data-billing-menu-view="grid" aria-pressed="true" title="Grid view" onclick="setBillingMenuView('grid')">
@@ -578,6 +661,7 @@
                 </div>
 
                 <div class="billing-workspace">
+                    <nav id="billingAccountTabs" class="billing-account-tabs billing-desktop-only" aria-label="Menu accounts"></nav>
                     <aside class="billing-category-panel">
                         <div class="billing-panel-heading billing-category-heading"><strong>Categories</strong><label class="billing-menu-account-wrap"><select id="billingMenuAccountSelect" aria-label="Menu account" onchange="selectBillingMenuAccount(this.value)"><option value="all">All accounts</option></select></label></div>
                         <div id="billingCategorySidebar" class="billing-category-sidebar" aria-label="Menu categories"></div>
@@ -593,12 +677,20 @@
                             <strong>Customer Information</strong>
                         </div>
                         <div class="billing-customer-step-intro">Look up an existing customer or enter details for this order.</div>
+                        <div class="billing-cart-topbar billing-desktop-only">
+                            <button type="button" class="billing-customer-open-btn billing-cart-customer-link" onclick="openBillingCustomerPanel()" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/></svg><span>Search or Add Customer</span></button>
+                            <div class="billing-sale-by"><small>Sale By</small><strong id="billingSaleByName">—</strong></div>
+                        </div>
                         <div class="billing-cart-header">
-                            <div><span class="eyebrow">CURRENT BILL</span><h3 id="orderType">Sale channel</h3></div>
-                            <div class="billing-cart-header-actions">
-                                <button type="button" class="billing-customer-open-btn" onclick="openBillingCustomerPanel()" aria-label="Customer information" aria-controls="billingCustomerPanel" title="Customer information" aria-expanded="false">
-                                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm0 2c-4.42 0-8 2.24-8 5v1h16v-1c0-2.76-3.58-5-8-5Z"/></svg>
-                                </button>
+                            <div><h3 id="orderType">Sale channel</h3></div>
+                            <div class="billing-cart-header-actions billing-desktop-only">
+                                <button type="button" onclick="clearBillingCart()" title="Clear bill"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M7 7l1 14h8l1-14M10 10v8m4-8v8"/></svg><small>Clear</small></button>
+                                <button type="button" onclick="toggleBillingOrderNotes()" title="Order notes"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h12l3 3v14H5zM8 8h8m-8 4h6m-6 4h4"/></svg><small>Order Notes</small></button>
+                                <button type="button" onclick="openPayment()" title="Checkout"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 6-7"/></svg><small>Checkout</small></button>
+                                <button type="button" onclick="saveOpenOrder()" title="Save as open order"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M10 8v8m4-8v8"/></svg><small>Hold</small></button>
+                            </div>
+                            <div class="billing-mobile-actions">
+                                <button type="button" class="billing-customer-open-btn" onclick="openBillingCustomerPanel()" aria-label="Customer information" aria-expanded="false">👤</button>
                                 <button type="button" class="billing-bill-view-btn" onclick="previewCurrentBill()">Bill View</button>
                                 <button type="button" class="clear-bill-btn" onclick="clearBillingCart()">Clear</button>
                             </div>
@@ -657,10 +749,12 @@
                             <div class="total"><strong>Total</strong><strong id="total">₹0</strong></div>
                         </div>
 
+                        <div class="billing-bill-summary billing-desktop-only"><button type="button" onclick="previewCurrentBill()">Bill</button><div><small>Total number of items</small><strong>Bill Amount</strong></div><div class="billing-bill-summary-values"><small id="billingSummaryCount">00</small><strong id="billingSummaryTotal">₹0.00</strong></div></div>
                         <div class="billing-action-row">
+                            <button type="button" class="billing-discount-action billing-desktop-only" onclick="openBillingAdjustmentsDialog()">% <span>Discount</span></button>
                             <button id="saveOrderBtn" class="save-order-btn" type="button" onclick="saveOpenOrder()">💾 Save Order</button>
-                            <button id="billingKotBtn" class="billing-kot-btn" type="button" onclick="printBillingKOT()" hidden>🖨️ KOT</button>
-                            <button class="pay-btn" type="button" onclick="openPayment()">💳 Proceed to Payment</button>
+                            <button id="billingKotBtn" class="billing-kot-btn" type="button" onclick="printBillingKOT()" title="Print KOT manually"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 8V3h10v5M7 17H5a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-2M7 14h10v7H7zM17 11h.01"/></svg><span>Print KOT</span></button>
+                            <button class="pay-btn" type="button" onclick="openPayment()">Checkout</button>
                         </div>
                     </aside>
                 </div>
@@ -670,14 +764,20 @@
         <section id="table-view" class="page billing-table-view-page">
             <div id="tableArea" class="billing-tables-area table-view-workspace">
                 <section class="table-view-list-panel" aria-label="Restaurant tables">
-                    <div class="table-view-list-heading"><div><strong>Select a table</strong><span id="billingTableHint">Choose any table to see its order.</span></div><div class="table-view-heading-actions"><small id="tableViewVisibleCount">Loading tables…</small><button type="button" class="table-view-adhoc-button" onclick="openAdhocTableDrawer()">＋ Adhoc table</button></div></div>
-                    <div class="table-view-filters" role="group" aria-label="Filter tables by status">
-                        <button type="button" class="active" data-table-view-filter="all" aria-pressed="true" onclick="setTableViewFilter('all')">All <span id="tableViewAllCount">0</span></button>
-                        <button type="button" data-table-view-filter="available" aria-pressed="false" onclick="setTableViewFilter('available')">Available <span id="tableViewAvailableCount">0</span></button>
-                        <button type="button" data-table-view-filter="occupied" aria-pressed="false" onclick="setTableViewFilter('occupied')">Occupied <span id="tableViewOccupiedCount">0</span></button>
-                        <button type="button" data-table-view-filter="reserved" aria-pressed="false" onclick="setTableViewFilter('reserved')">Reserved <span id="tableViewReservedCount">0</span></button>
+                    <div class="table-view-topbar">
+                        <label class="table-view-area-select" aria-label="Filter tables by area">
+                            <select id="tableViewAreaFilters" onchange="setTableViewAreaFilter(this.value)"><option value="all">All Tables</option></select>
+                        </label>
+                        <label class="table-view-search" for="tableViewSearch">
+                            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>
+                            <input id="tableViewSearch" type="search" placeholder="Search Table..." autocomplete="off" oninput="applyTableViewFilter()">
+                        </label>
+                        <div class="table-view-filters" role="group" aria-label="Filter tables by status">
+                            <button type="button" data-table-view-filter="available" aria-pressed="false" onclick="setTableViewFilter(tableViewStatusFilter === 'available' ? 'all' : 'available')"><i class="table-status-swatch vacant"></i>Vacant</button>
+                            <button type="button" data-table-view-filter="occupied" aria-pressed="false" onclick="setTableViewFilter(tableViewStatusFilter === 'occupied' ? 'all' : 'occupied')"><i class="table-status-swatch open"></i>Open</button>
+                            <button type="button" data-table-view-filter="bill_printed" aria-pressed="false" onclick="setTableViewFilter(tableViewStatusFilter === 'bill_printed' ? 'all' : 'bill_printed')"><i class="table-status-swatch printed"></i>Bill Printed</button>
+                        </div>
                     </div>
-                    <div id="tableViewAreaFilters" class="table-view-area-filters" role="group" aria-label="Filter tables by area"></div>
                     <div id="billingTablesGrid" class="billing-tables-grid"></div>
                 </section>
                 <aside id="tableViewOrderPanel" class="table-view-order-panel" aria-label="Selected table order" aria-live="polite">
@@ -686,21 +786,12 @@
             </div>
         </section>
         <section id="orders" class="page orders-page">
-            <div class="orders-tabs" role="tablist" aria-label="Order status">
-                <button type="button" class="orders-tab-btn active" data-tab="open" onclick="switchOrdersTab('open')">Open <span id="openOrdersCount">0</span></button>
-                <button type="button" class="orders-tab-btn" data-tab="closed" onclick="switchOrdersTab('closed')">Closed <span id="closedOrdersCount">0</span></button>
-                <button type="button" class="orders-tab-btn" data-tab="cancelled" onclick="switchOrdersTab('cancelled')">Cancelled <span id="cancelledOrdersCount">0</span></button>
-                <button type="button" class="orders-tab-btn" data-tab="amount_due" onclick="switchOrdersTab('amount_due')">Amount Due <span id="amountDueOrdersCount">0</span></button>
-                <div class="orders-header-actions">
-                    <div class="orders-search-tools">
-                        <button id="ordersFilterToggle" type="button" class="orders-filter-toggle" onclick="toggleOrdersFilters()" aria-expanded="false" aria-controls="ordersFilterBar" title="Show order filters">
-                            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10m-7 6h4"/><circle cx="8" cy="6" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="12" cy="18" r="1.5"/></svg>
-                            <span>Filters</span><span id="ordersFilterBadge" class="orders-filter-badge" hidden>0</span>
-                        </button>
-                        <label class="orders-search" for="ordersSearch"><span aria-hidden="true">⌕</span><input id="ordersSearch" type="search" placeholder="Search order, table, customer…" autocomplete="off" oninput="filterOrders()"><button type="button" onclick="clearOrdersSearch()" aria-label="Clear order search">×</button></label>
-                    </div>
-                    <button type="button" class="big-btn orders-new-order-btn" onclick="showPage('new-order')">＋ New Order</button>
-                </div>
+            <div class="orders-topbar">
+                <span class="orders-store-tab" aria-current="page">In-Store</span>
+                <label class="orders-top-search" for="ordersSearch"><svg class="orders-ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg><input id="ordersSearch" type="search" placeholder="Search order..." autocomplete="off" oninput="filterOrders()"></label>
+                <button type="button" class="orders-top-tool" onclick="focusOrdersBarcodeSearch()" aria-label="Search with a barcode scanner" title="Focus search for a barcode scanner"><svg class="orders-ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8V4h4m10 0h4v4M3 16v4h4m10 0h4v-4M7 8v8m3-8v8m3-8v8m3-8v8m2-8v8"/></svg></button>
+                <button id="ordersFilterToggle" type="button" class="orders-top-tool orders-filter-toggle" onclick="toggleOrdersFilters()" aria-expanded="false" aria-controls="ordersFilterBar" aria-label="Show order filters" title="Show order filters"><svg class="orders-ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/><path d="M8 4v4m8 2v4m-6 2v4"/></svg><span id="ordersFilterBadge" class="orders-filter-badge" hidden>0</span></button>
+                <button type="button" class="orders-refresh-btn" onclick="refreshMyOrders()"><svg class="orders-ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 8a8 8 0 1 0 0 8M20 3v5h-5"/></svg><span>Refresh Orders</span></button>
             </div>
             <div id="ordersFilterBar" class="orders-filter-bar" aria-label="Advanced order search" hidden>
                 <label><span>Status</span><select id="ordersStatusFilter" onchange="filterOrders()"><option value="">Use selected tab</option><option value="open">Open</option><option value="closed">Closed</option><option value="cancelled">Cancelled</option></select></label>
@@ -711,24 +802,34 @@
                 <button type="button" class="orders-filter-reset" onclick="resetOrdersFilters()">Reset filters</button>
             </div>
             <div class="orders-workspace">
+                <nav class="orders-tabs" role="tablist" aria-label="In-store order status" aria-orientation="vertical">
+                    <button type="button" class="orders-tab-btn active" data-tab="open" role="tab" aria-selected="true" aria-controls="ordersTableBody" onclick="switchOrdersTab('open')"><svg class="orders-ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="7"/><path d="M9 9h6M9 12h6M9 15h4"/></svg><span>Open</span><span class="orders-tab-count" id="openOrdersCount">0</span></button>
+                    <button type="button" class="orders-tab-btn" data-tab="closed" role="tab" aria-selected="false" aria-controls="ordersTableBody" onclick="switchOrdersTab('closed')"><svg class="orders-ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 1 2.3 5.7M4 16v4h4M12 7v5l3 2"/></svg><span>Closed</span><span class="orders-tab-count" id="closedOrdersCount">0</span></button>
+                    <button type="button" class="orders-tab-btn" data-tab="cancelled" role="tab" aria-selected="false" aria-controls="ordersTableBody" onclick="switchOrdersTab('cancelled')"><svg class="orders-ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 16h12l-2-3V9a4 4 0 0 0-8 0v4zM10 19h4M17 5l4 4m0-4-4 4"/></svg><span>Cancelled</span><span class="orders-tab-count" id="cancelledOrdersCount">0</span></button>
+                    <button type="button" class="orders-tab-btn" data-tab="amount_due" role="tab" aria-selected="false" aria-controls="ordersTableBody" onclick="switchOrdersTab('amount_due')"><svg class="orders-ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="17" height="15" rx="3"/><path d="M15 11h6v5h-6a2.5 2.5 0 0 1 0-5zM16 13.5h.1"/></svg><span>Amount Due</span><span class="orders-tab-count" id="amountDueOrdersCount">0</span></button>
+                    <button type="button" class="orders-tab-btn" data-tab="advance" role="tab" aria-selected="false" aria-controls="ordersTableBody" onclick="switchOrdersTab('advance')"><svg class="orders-ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18M8 14h3m2 3h3"/></svg><span>Advance Orders</span><span class="orders-tab-count" id="advanceOrdersCount">0</span></button>
+                </nav>
                 <section class="orders-list-panel" aria-label="Order list">
                     <div class="orders-list-heading"><div><strong id="ordersListTitle">Open orders</strong><span id="ordersResultCount">0 orders</span></div><button type="button" onclick="updateOrdersTable(true)" aria-label="Refresh orders">↻</button></div>
                     <div id="ordersTableBody" class="orders-list" role="list" aria-live="polite"></div>
                 </section>
                 <aside id="ordersDetailPane" class="orders-detail-panel" aria-label="Selected order details">
-                    <div class="orders-detail-heading"><div><span class="eyebrow">ORDER DETAILS</span><h3 id="orderDetailsPanelTitle">Select an order</h3><p id="orderDetailsPanelHint">Choose an order from the list to see its items and bill.</p></div><button type="button" class="orders-detail-close" onclick="closeOrderDetails()" aria-label="Clear selected order">×</button></div>
-                    <div id="orderDetailsToolbar" class="orders-detail-toolbar" hidden>
-                        <button id="orderDetailsEditButton" type="button" class="orders-detail-tool orders-detail-edit-tool" hidden aria-label="Edit order" title="Edit order"><span class="orders-detail-tool-icon" aria-hidden="true">✎</span><small>Edit Order</small></button>
-                        <button type="button" class="orders-detail-tool" onclick="openOrderKOTView()" aria-label="KOT view" title="KOT view"><span class="orders-detail-tool-icon orders-kot-grid-icon" aria-hidden="true"><i></i><i></i><i></i><i></i></span><small>KOT View</small></button>
-                        <button type="button" class="orders-detail-tool active" onclick="focusOrderInfo()" aria-label="Order info" title="Order info"><span class="orders-detail-tool-icon" aria-hidden="true">ⓘ</span><small>Order Info</small></button>
-                        <div class="orders-detail-more-wrap">
-                            <button id="orderDetailsMoreButton" type="button" class="orders-detail-tool" onclick="toggleOrderDetailsMenu(event)" aria-haspopup="menu" aria-expanded="false" aria-label="More order actions" title="More info"><span class="orders-detail-tool-icon orders-kebab-icon" aria-hidden="true">⋮</span><small>More Info</small></button>
-                            <div id="orderDetailsMoreMenu" class="orders-detail-more-menu" role="menu" hidden></div>
+                    <div class="orders-detail-topbar">
+                        <div class="orders-detail-heading"><span class="orders-card-badge" aria-hidden="true"><svg class="orders-ui-icon" viewBox="0 0 24 24"><path d="M6 3l2 2 2-2 2 2 2-2 2 2 2-2v18l-2-2-2 2-2-2-2 2-2-2-2 2zM9 9h6m-6 4h6"/></svg></span><div><h3 id="orderDetailsPanelTitle">Select an order</h3><p id="orderDetailsPanelHint"></p></div></div>
+                        <div id="orderDetailsToolbar" class="orders-detail-toolbar" hidden>
+                            <button id="ordersViewToggle" type="button" class="orders-detail-tool" onclick="toggleMyOrdersKOTView()" aria-label="KOT view" title="KOT view"><span class="orders-detail-tool-icon orders-kot-grid-icon" aria-hidden="true"><i></i><i></i><i></i><i></i></span><small id="ordersViewToggleLabel">KOT View</small></button>
+                            <button id="ordersInfoToggle" type="button" class="orders-detail-tool active" onclick="focusOrderInfo()" aria-label="Order info" aria-expanded="false" title="Order info"><span class="orders-detail-tool-icon" aria-hidden="true">ⓘ</span><small>Order Info</small></button>
+                            <div class="orders-detail-more-wrap">
+                                <button id="orderDetailsMoreButton" type="button" class="orders-detail-tool" onclick="toggleOrderDetailsMenu(event)" aria-haspopup="menu" aria-expanded="false" aria-label="More order actions" title="More info"><span class="orders-detail-tool-icon orders-kebab-icon" aria-hidden="true">⋮</span><small>More Info</small></button>
+                                <div id="orderDetailsMoreMenu" class="orders-detail-more-menu" role="menu" hidden></div>
+                            </div>
                         </div>
                     </div>
                     <div id="qrOrderWorkflow" class="qr-order-workflow" hidden></div>
-                    <div id="orderDetailsEmpty" class="orders-detail-empty"><span>🧾</span><strong>No order selected</strong><p>Order items, payment status and actions will appear here.</p></div>
+                    <div id="orderDetailsEmpty" class="orders-detail-empty"><svg class="orders-empty-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h18M5 12a7 7 0 0 0 14 0M8 19l-2 3m10-3 2 3M8 8V5m4 3V3m4 5V5"/></svg><span>Select order to view details</span></div>
                     <div id="orderDetailsContent" hidden></div>
+                    <div id="ordersInlineKot" class="orders-inline-kot" hidden></div>
+                    <div id="ordersSelectedBillTotal" class="orders-selected-bill-total" hidden></div>
                     <div id="orderDetailsActions" class="orders-detail-actions" hidden></div>
                 </aside>
             </div>
@@ -1648,13 +1749,13 @@
     <div class="dashboard-box settings-page">
         <div class="customer-header">
             <div>
-                <h2>⚙️ Settings</h2>
+                <h2>Settings</h2>
                 <p style="color:#777;margin-top:5px;">Restaurant, bill template and thermal printer settings</p>
             </div>
             <button class="big-btn" type="button" onclick="saveSettings()">💾 Save Settings</button>
         </div>
 
-        <div id="settingsModuleOverview" class="module-card-grid settings-module-grid"></div>
+        <div id="settingsModuleOverview" class="settings-directory"></div>
         <div id="settingsFeatureHeader" class="module-subpage-header" hidden>
             <button type="button" class="module-back-button" onclick="showSettingsFeature('')">← Settings</button>
             <div><span class="module-eyebrow">SETTINGS</span><h2 id="settingsFeatureTitle">Settings</h2><p id="settingsFeatureDescription">Manage this area of your POS.</p></div>
@@ -2050,7 +2151,6 @@
         <button type="button" class="module-navigation-card" onclick="showSalesReportView('gst')"><span class="module-card-icon">🧾</span><span class="module-card-copy"><strong>GST / Tax Report</strong><span>Taxable sales and GST collected.</span></span><span class="module-card-arrow" aria-hidden="true">›</span></button>
         <button type="button" class="module-navigation-card" onclick="showSalesReportView('sale-items-transaction')"><span class="module-card-icon">🧾</span><span class="module-card-copy"><strong>Sale Items by Transaction</strong><span>See every sold item under its order and download the item-level report.</span></span><span class="module-card-arrow" aria-hidden="true">›</span></button>
         <button type="button" class="module-navigation-card" onclick="showSalesReportView('audit')"><span class="module-card-icon">🔎</span><span class="module-card-copy"><strong>Sale Transaction Audit</strong><span>Completed sales by order, invoice, payment and balance.</span></span><span class="module-card-arrow" aria-hidden="true">›</span></button>
-        <button type="button" class="module-navigation-card" onclick="showSalesReportView('qr-analytics')"><span class="module-card-icon">⌁</span><span class="module-card-copy"><strong>QR Menu Analytics</strong><span>Views, popular items, checkout activity and abandoned carts over 30 days.</span></span><span class="module-card-arrow" aria-hidden="true">›</span></button>
         <button type="button" class="module-navigation-card" onclick="showSalesReportView('order-activity')"><span class="module-card-icon">◷</span><span class="module-card-copy"><strong>Order Activity Audit</strong><span>See order edits, item and order cancellations, discounts, payments and staff actions.</span></span><span class="module-card-arrow" aria-hidden="true">›</span></button>
         <button type="button" class="module-navigation-card" onclick="showSalesReportView('discounts')"><span class="module-card-icon">％</span><span class="module-card-copy"><strong>Discounted Orders</strong><span>Completed orders that used a discount.</span></span><span class="module-card-arrow" aria-hidden="true">›</span></button>
         <button type="button" class="module-navigation-card" onclick="showSalesReportView('non-chargeable')"><span class="module-card-icon">🧾</span><span class="module-card-copy"><strong>Non-chargeable Orders</strong><span>Completed orders recorded without payment.</span></span><span class="module-card-arrow" aria-hidden="true">›</span></button>
@@ -2457,25 +2557,6 @@
     </div>
 </div>
 
-<div class="dashboard-box qr-menu-analytics-box">
-    <div class="sales-audit-header">
-        <div><h3>⌁ QR Menu Analytics</h3><p class="access-muted">Guest menu activity and popular QR orders for the last 30 days.</p></div>
-        <button type="button" class="cancel-btn" onclick="loadQrMenuAnalyticsReport()">Refresh analytics</button>
-    </div>
-    <div id="qrAnalyticsStatus" class="access-muted" role="status">Load analytics to see the latest QR menu activity.</div>
-    <div class="qr-analytics-kpis" aria-live="polite">
-        <article><span>Menu views</span><strong id="qrAnalyticsViews">—</strong></article>
-        <article><span>Unique visitors</span><strong id="qrAnalyticsVisitors">—</strong></article>
-        <article><span>Carts started</span><strong id="qrAnalyticsCarts">—</strong></article>
-        <article><span>Checkout starts</span><strong id="qrAnalyticsCheckouts">—</strong></article>
-        <article><span>QR orders</span><strong id="qrAnalyticsOrders">—</strong></article>
-        <article><span>Abandoned carts</span><strong id="qrAnalyticsAbandoned">—</strong></article>
-        <article><span>Visitor conversion</span><strong id="qrAnalyticsConversion">—</strong></article>
-    </div>
-    <h4 class="qr-analytics-subheading">Popular QR menu items</h4>
-    <div class="table-container"><table><thead><tr><th>Item</th><th>Category</th><th>Qty sold</th><th>Sales</th></tr></thead><tbody id="qrPopularItemsBody"><tr><td colspan="4">No analytics loaded.</td></tr></tbody></table></div>
-</div>
-
 <div class="dashboard-box order-activity-audit-box">
     <div class="sales-audit-header">
         <div><h3>◷ Order Activity Audit</h3><p class="access-muted">Staff and customer events recorded against orders during the selected date range.</p></div>
@@ -2534,6 +2615,19 @@
         <div class="menu-form-section"><div class="menu-form-section-head"><div><h3>Variant prices</h3><p>Update sizes such as Small, Regular or Large.</p></div></div><div id="menuVariantPriceEditor"></div></div>
         <div class="modal-actions"><button type="button" class="big-btn" onclick="saveMenuPriceEditor()">Save prices</button><button type="button" class="cancel-btn" onclick="closeMenuPriceEditor()">Cancel</button></div>
       </div>
+    </div>
+    <div id="tableViewItemEditor" class="table-item-editor-overlay" role="dialog" aria-modal="true" aria-labelledby="tableViewItemEditorTitle" hidden>
+        <div class="table-item-editor-dialog">
+            <header class="table-item-editor-header"><div><small>TABLE VIEW</small><h2 id="tableViewItemEditorTitle">Edit items</h2></div><button type="button" class="table-item-editor-close" onclick="closeTableViewItemEditor()" aria-label="Close item editor">×</button></header>
+            <div class="table-item-editor-body">
+                <section class="table-item-editor-menu">
+                    <div class="table-item-editor-filters"><input id="tableViewItemSearch" type="search" placeholder="Search menu items…" oninput="renderTableViewItemEditorMenu()"><select id="tableViewItemCategory" aria-label="Menu category" onchange="renderTableViewItemEditorMenu()"></select></div>
+                    <div id="tableViewItemMenu" class="table-item-editor-grid"></div>
+                </section>
+                <section class="table-item-editor-cart"><h3>Current bill</h3><div id="tableViewItemCart"></div><div class="table-item-editor-total"><span>Bill amount</span><strong id="tableViewItemTotal"></strong></div></section>
+            </div>
+            <footer class="table-item-editor-footer"><button type="button" onclick="closeTableViewItemEditor()">Cancel</button><button type="button" id="tableViewItemSave" onclick="saveTableViewItemEditor()">Save order</button></footer>
+        </div>
     </div>
     <div id="itemOptionsModal" class="modal item-customizer-modal" role="dialog" aria-modal="true" aria-labelledby="itemOptionsTitle">
         <div class="modal-content variant-picker-modal item-customizer-content">
@@ -3313,7 +3407,7 @@ Visit Again 😊</p>
     <div class="modal-content order-kot-view-modal-content">
         <div class="modal-header order-kot-view-header"><div><span class="eyebrow">KITCHEN TICKETS</span><h2 id="orderKOTViewTitle">KOT View</h2></div><button type="button" class="close-btn" onclick="closeOrderKOTView()" aria-label="Close KOT view">×</button></div>
         <div id="orderKOTViewBody" class="order-kot-view-body"><p class="access-muted">Loading kitchen tickets…</p></div>
-        <div class="order-kot-view-footer"><button type="button" class="table-action-btn" onclick="closeOrderKOTView()">Close</button><button id="orderKOTPrintAllButton" type="button" class="big-btn" onclick="printKOT(window.orderKOTViewOrderId)">🖨️ Print / Reprint all</button></div>
+        <div class="order-kot-view-footer"><button type="button" class="table-action-btn" onclick="closeOrderKOTView()">Close</button><button id="orderKOTPrintAllButton" type="button" class="big-btn" onclick="printAllOrderKOT(window.orderKOTViewOrderId)">🖨️ Print / Reprint all</button></div>
     </div>
 </div>
 
@@ -3387,16 +3481,63 @@ Visit Again 😊</p>
 
 <div id="billingAdjustmentsDialog" class="modal" role="dialog" aria-modal="true" aria-labelledby="billingAdjustmentsDialogTitle">
     <div class="modal-content billing-adjustments-dialog-content">
-        <div class="modal-header">
-            <div><span class="module-eyebrow">CURRENT BILL</span><h2 id="billingAdjustmentsDialogTitle">Discounts & charges</h2><p>Choose a saved rule, or enter an authorized manual amount for this order.</p></div>
-            <button class="close-btn" type="button" onclick="closeBillingAdjustmentsDialog()" aria-label="Close">✕</button>
-        </div>
-        <div class="billing-adjustment-dialog-grid">
-            <div class="billing-adjustment-dialog-card"><div class="billing-adjustment-dialog-heading"><span>−</span><div><strong>Order discount</strong><small>Reduce the full bill total</small></div></div><label for="billingDiscountSelect">Choose an order-level discount</label><select id="billingDiscountSelect" onchange="onBillingDiscountRuleChanged()"><option value="">No discount</option></select><div id="billingDiscountOverrideWrap" class="form-group" hidden><label for="billingDiscountOverride">Override discount amount (₹)</label><input id="billingDiscountOverride" type="number" min="0" step="0.01" inputmode="decimal" placeholder="Optional · replaces the selected discount" oninput="updateCart();updateBillingAdjustmentSummary()" onchange="onBillingDiscountOverrideChanged()"><small>Fixed amount for this order. Requires the Override Discount permission.</small></div><small id="billingDiscountRuleHelp" class="billing-adjustment-rule-help" role="status" aria-live="polite">No discount selected.</small></div>
-            <div class="billing-adjustment-dialog-card"><div class="billing-adjustment-dialog-heading charge"><span>＋</span><div><strong>Charge</strong><small>Add a service charge</small></div></div><label for="billingChargeSelect">Choose a charge</label><select id="billingChargeSelect" onchange="onBillingChargeRuleChanged()"><option value="">No charge</option></select><div id="billingChargeOverrideWrap" class="form-group" hidden><label for="billingChargeOverride">Override charge amount (₹)</label><input id="billingChargeOverride" type="number" min="0" step="0.01" inputmode="decimal" placeholder="Optional · replaces the selected charge" oninput="updateCart();updateBillingAdjustmentSummary()"><small>Fixed amount for this order. Requires the Override Charge permission.</small></div><small id="billingChargeRuleHelp" class="billing-adjustment-rule-help">No charge selected.</small></div>
-        </div>
-        <div class="billing-adjustments-dialog-footer"><span id="billingAdjustmentDialogTotal">Order total: ₹0</span><div><button type="button" class="table-action-btn" onclick="clearBillingAdjustmentsDialog()">Clear selections</button><button type="button" class="cancel-btn" onclick="closeBillingAdjustmentsDialog()">Cancel</button><button type="button" id="billingAdjustmentApplyButton" class="big-btn" onclick="applyBillingAdjustmentsDialog()">Apply</button></div></div>
-        <button type="button" class="billing-adjustment-create-link" onclick="closeBillingAdjustmentsDialog();openBillingAdjustmentModal()">＋ Create a discount or charge rule</button>
+        <section class="billing-discount-list-panel">
+            <header class="billing-discount-panel-header"><h2 id="billingAdjustmentsDialogTitle">Discounts &amp; Deals</h2></header>
+            <div class="billing-discount-list-content">
+                <label for="billingDiscountVoucher">Coupons</label>
+                <div class="billing-discount-voucher">
+                    <input id="billingDiscountVoucher" type="text" autocomplete="off" placeholder="Enter a discount or deal name" oninput="updateBillingVoucherButton()" onkeydown="if(event.key==='Enter'){event.preventDefault();applyBillingVoucher()}">
+                    <button id="billingVoucherApply" type="button" onclick="applyBillingVoucher()" disabled>Apply</button>
+                </div>
+                <p id="billingVoucherMessage" class="billing-voucher-message" role="status" aria-live="polite" hidden></p>
+                <h3 class="billing-discount-section-title">Discounts &amp; deals</h3>
+                <div id="billingDiscountPickerList" class="billing-discount-picker-list" onclick="handleBillingDiscountPickerClick(event)"></div>
+                <section class="billing-discount-extra">
+                    <h3>Charges</h3>
+                    <select id="billingDiscountSelect" hidden onchange="onBillingDiscountRuleChanged()"><option value="">No discount</option></select>
+                    <select id="billingChargeSelect" hidden onchange="onBillingChargeRuleChanged()"><option value="">No charge</option></select>
+                    <div id="billingChargePickerList" class="billing-discount-picker-list" onclick="handleBillingChargePickerClick(event)"></div>
+                    <div class="billing-discount-extra-fields">
+                        <small id="billingDiscountRuleHelp" role="status"></small>
+                        <div id="billingDiscountOverrideWrap" hidden><label for="billingDiscountOverride">Override discount amount (₹)</label><input id="billingDiscountOverride" type="number" min="0" step="0.01" inputmode="decimal" placeholder="Optional fixed amount" oninput="billingDiscountOverridePercent=null;updateCart();updateBillingAdjustmentSummary()" onchange="onBillingDiscountOverrideChanged()"></div>
+                        <small id="billingChargeRuleHelp" role="status"></small>
+                        <div id="billingChargeOverrideWrap" hidden><label for="billingChargeOverride">Override charge amount (₹)</label><input id="billingChargeOverride" type="number" min="0" step="0.01" inputmode="decimal" placeholder="Optional fixed amount" oninput="updateCart();updateBillingAdjustmentSummary()"></div>
+                        <button type="button" class="billing-discount-clear" onclick="clearBillingAdjustmentsDialog()">Clear selections</button>
+                    </div>
+                </section>
+                <button type="button" class="billing-adjustment-create-link" onclick="closeBillingAdjustmentsDialog();openBillingAdjustmentModal()">＋ Create a discount or charge rule</button>
+            </div>
+        </section>
+        <aside class="billing-discount-bill-panel" aria-label="Current bill summary">
+            <header class="billing-discount-bill-header"><div><span id="billingDiscountBillChannel"></span><strong id="billingDiscountBillNumber"></strong></div><div><span id="billingDiscountBillDate"></span><strong id="billingDiscountBillAmount"></strong></div></header>
+            <div class="billing-discount-bill-body">
+                <details class="billing-discount-subtotal"><summary><span>Sub Total</span><strong id="billingDiscountBillSubtotal"></strong></summary><div id="billingDiscountBillItems"></div></details>
+                <div class="billing-discount-bill-line"><span>Tax</span><strong id="billingDiscountBillTax"></strong></div>
+                <div id="billingDiscountBillDiscountRow" class="billing-discount-bill-line" hidden><span>Discount</span><strong id="billingDiscountBillDiscount"></strong></div>
+                <div id="billingDiscountBillChargeRow" class="billing-discount-bill-line" hidden><span>Charges</span><strong id="billingDiscountBillCharge"></strong></div>
+                <div id="billingDiscountBillRoundingRow" class="billing-discount-bill-line" hidden><span>Rounding</span><strong id="billingDiscountBillRounding"></strong></div>
+                <div class="billing-discount-bill-total"><span>Bill Total</span><strong id="billingDiscountBillTotal"></strong></div>
+            </div>
+            <footer class="billing-discount-bill-actions">
+                <button type="button" id="billingAdjustmentApplyButton" onclick="applyBillingAdjustmentsDialog()">Save to Cart</button>
+                <button type="button" id="billingDiscountCheckoutButton" onclick="checkoutFromBillingDiscounts()">Checkout</button>
+            </footer>
+        </aside>
+        <button class="billing-discount-close" type="button" onclick="closeBillingAdjustmentsDialog()" aria-label="Close discounts and deals">×</button>
+    </div>
+</div>
+
+<div id="billingDiscountOverrideEditor" class="billing-discount-override-editor" role="dialog" aria-modal="true" aria-labelledby="billingDiscountOverrideEditorTitle" hidden onkeydown="if(event.key==='Escape'){event.stopPropagation();closeBillingDiscountOverrideEditor()}">
+    <div class="billing-discount-override-card">
+        <header><div><span>Current bill</span><h2 id="billingDiscountOverrideEditorTitle">Override discount</h2></div><button type="button" onclick="closeBillingDiscountOverrideEditor()" aria-label="Close">×</button></header>
+        <p id="billingDiscountOverrideEditorName"></p>
+        <fieldset><legend>Discount type</legend><label><input type="radio" name="billingDiscountOverrideMode" value="percent" onchange="changeBillingDiscountOverrideMode(this.value)"> Percentage</label><label><input type="radio" name="billingDiscountOverrideMode" value="fixed" onchange="changeBillingDiscountOverrideMode(this.value)"> Fixed amount</label></fieldset>
+        <label for="billingDiscountOverrideEditorValue" id="billingDiscountOverrideEditorUnit">Amount (₹)</label>
+        <input id="billingDiscountOverrideEditorValue" type="number" min="0" step="0.01" inputmode="decimal" oninput="updateBillingDiscountOverridePreview()">
+        <div class="billing-discount-override-preview"><span>Discount on this bill</span><strong id="billingDiscountOverrideEditorPreview">—</strong></div>
+        <small class="billing-discount-override-note">Percentage overrides follow cart changes until saving. The final amount is saved with the bill.</small>
+        <p id="billingDiscountOverrideEditorError" role="alert" hidden></p>
+        <footer><button type="button" onclick="closeBillingDiscountOverrideEditor()">Cancel</button><button type="button" onclick="applyBillingDiscountOverrideEditor()">Apply override</button></footer>
     </div>
 </div>
 

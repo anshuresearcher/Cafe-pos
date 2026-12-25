@@ -575,6 +575,187 @@ export async function createOpenOrder(request, env, businessId, bridgeClaims) {
   }
 }
 
+function isTransferableOrderStatus(order) {
+  return ["open", "pending", "preparing", "ready"].includes(String(order?.status || "").trim().toLowerCase());
+}
+
+function transferWriteToken() {
+  return new Date().toISOString().replace("T", " ").replace("Z", "")
+    + String(Math.floor(Math.random() * 1000000)).padStart(6, "0");
+}
+
+function totalsForTransferredItems(order, sourceItems) {
+  const lines = sourceItems.map((item) => {
+    const quantity = Math.max(0, Number(item.quantity) || 0);
+    const lineTotal = Math.max(0, Number(item.line_total) || (Number(item.price) || 0) * quantity);
+    const taxRate = Math.max(0, Number(item.tax_rate) || 0);
+    const taxMode = String(item.tax_mode || "").toLowerCase() === "inclusive" ? "inclusive" : "exclusive";
+    const subtotal = taxMode === "inclusive" && taxRate > 0 ? lineTotal / (1 + taxRate / 100) : lineTotal;
+    const itemDiscount = Math.min(subtotal, Math.max(0, Number(item.item_discount_amount) || 0));
+    return { subtotal, itemDiscount, taxRate, taxMode };
+  });
+  const subtotal = money(lines.reduce((sum, line) => sum + line.subtotal, 0));
+  const itemDiscount = money(lines.reduce((sum, line) => sum + line.itemDiscount, 0));
+  const discountBase = Math.max(0, subtotal - itemDiscount);
+  const orderDiscount = Math.min(discountBase, Math.max(0, (Number(order?.discount) || 0) - itemDiscount));
+  let remainingDiscount = orderDiscount;
+  let assignedDiscount = 0;
+  let gst = 0;
+  lines.forEach((line, index) => {
+    const lineBase = Math.max(0, line.subtotal - line.itemDiscount);
+    const lineDiscount = index === lines.length - 1
+      ? Math.min(lineBase, remainingDiscount)
+      : Math.min(lineBase, discountBase > 0 ? orderDiscount * lineBase / discountBase : 0);
+    remainingDiscount = Math.max(0, remainingDiscount - lineDiscount);
+    assignedDiscount += lineDiscount;
+    gst += Math.max(0, lineBase - lineDiscount) * line.taxRate / 100;
+  });
+  const discount = money(itemDiscount + assignedDiscount);
+  const serviceCharge = Math.max(0, Number(order?.service_charge) || 0);
+  return {
+    subtotal,
+    gst: money(gst),
+    discount,
+    serviceCharge,
+    total: money(Math.max(0, subtotal - discount) + serviceCharge + money(gst)),
+  };
+}
+
+async function transferOpenOrderTable(env, businessId, bridgeClaims, orderId, body) {
+  if (!bridgeClaims || bridgeClaims.scope !== "orders.edit_open" || Number(bridgeClaims.business_id) !== businessId) {
+    return { status: 403, error: "A signed open-order edit permission is required." };
+  }
+  try {
+    const targetTable = String(body.destinationTableNumber ?? body.tableNumber ?? "").trim().slice(0, 80);
+    if (!targetTable) throw failure(400, "Choose a destination table.");
+    const source = await env.DB.prepare("SELECT id, order_type, table_number, status, pax, updated_at FROM orders WHERE id = ? AND business_id = ? LIMIT 1")
+      .bind(orderId, businessId).first();
+    if (!source) throw failure(404, "Order not found.");
+    if (String(source.order_type || "").toLowerCase() !== "dine-in" || !String(source.table_number || "").trim()) {
+      throw failure(409, "Only a dine-in table order can be transferred.");
+    }
+    if (!isTransferableOrderStatus(source)) throw failure(409, "Only an open table order can be transferred.");
+    const sourceTable = await env.DB.prepare("SELECT id, table_number FROM restaurant_tables WHERE business_id = ? AND (CAST(table_number AS TEXT) = ? OR CAST(id AS TEXT) = ?) LIMIT 1")
+      .bind(businessId, String(source.table_number), String(source.table_number)).first();
+    if (!sourceTable) throw failure(409, "The source table no longer exists.");
+    const sourceTableNumber = String(sourceTable.table_number);
+    if (sourceTableNumber === targetTable) throw failure(400, "Choose a different table.");
+    const pax = Math.max(1, Number(source.pax) || 1);
+    const target = await env.DB.prepare("SELECT id, table_number, capacity, status FROM restaurant_tables WHERE business_id = ? AND CAST(table_number AS TEXT) = ? LIMIT 1")
+      .bind(businessId, targetTable).first();
+    if (!target) throw failure(404, "Destination table not found.");
+    if (String(target.status || "").trim().toLowerCase() !== "available") throw failure(409, "Destination table is not vacant.");
+    if (Number(target.capacity) > 0 && Number(target.capacity) < pax) throw failure(409, "Destination table does not have enough seats for this order.");
+
+    const sourceWriteToken = transferWriteToken();
+    const statements = [
+      env.DB.prepare("UPDATE restaurant_tables SET status = 'Occupied' WHERE business_id = ? AND CAST(table_number AS TEXT) = ? AND lower(trim(coalesce(status, ''))) = 'available' AND (capacity <= 0 OR capacity >= ?) AND NOT EXISTS (SELECT 1 FROM orders WHERE business_id = ? AND order_type = 'Dine-in' AND CAST(table_number AS TEXT) IN (?, ?) AND lower(trim(coalesce(status, ''))) NOT IN ('completed', 'cancelled'))")
+        .bind(businessId, targetTable, pax, businessId, targetTable, String(target.id)),
+      env.DB.prepare("UPDATE orders SET table_number = ?, updated_at = ? WHERE id = ? AND business_id = ? AND CAST(table_number AS TEXT) = ? AND lower(trim(coalesce(order_type, ''))) = 'dine-in' AND lower(trim(coalesce(status, ''))) IN ('open', 'pending', 'preparing', 'ready') AND updated_at = ? AND EXISTS (SELECT 1 FROM restaurant_tables t WHERE t.business_id = ? AND CAST(t.table_number AS TEXT) = ? AND lower(trim(coalesce(t.status, ''))) = 'occupied') AND NOT EXISTS (SELECT 1 FROM orders other WHERE other.business_id = ? AND other.id <> orders.id AND other.order_type = 'Dine-in' AND CAST(other.table_number AS TEXT) IN (?, ?) AND lower(trim(coalesce(other.status, ''))) NOT IN ('completed', 'cancelled'))")
+        .bind(targetTable, sourceWriteToken, orderId, businessId, String(source.table_number), String(source.updated_at || ""), businessId, targetTable, businessId, targetTable, String(target.id)),
+      env.DB.prepare("UPDATE restaurant_tables SET status = 'Available' WHERE business_id = ? AND id = ? AND NOT EXISTS (SELECT 1 FROM orders WHERE business_id = ? AND order_type = 'Dine-in' AND CAST(table_number AS TEXT) IN (?, ?) AND lower(trim(coalesce(status, ''))) NOT IN ('completed', 'cancelled'))")
+        .bind(businessId, Number(sourceTable.id), businessId, sourceTableNumber, String(source.table_number)),
+      env.DB.prepare("INSERT INTO order_activity (order_id, event_type, description, actor, business_id, actor_user_id) SELECT ?, 'Table transferred', ?, COALESCE(u.display_name, u.username, 'Staff'), ?, ? FROM app_users u WHERE u.id = ? AND u.business_id = ? AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND business_id = ? AND updated_at = ?) UNION ALL SELECT ?, 'Table transferred', ?, 'Staff', ?, ? WHERE NOT EXISTS (SELECT 1 FROM app_users WHERE id = ? AND business_id = ?) AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND business_id = ? AND updated_at = ?)")
+        .bind(orderId, `Table transferred from ${sourceTableNumber} to ${targetTable}.`, businessId, Number(bridgeClaims.sub), Number(bridgeClaims.sub), businessId, orderId, businessId, sourceWriteToken,
+          orderId, `Table transferred from ${sourceTableNumber} to ${targetTable}.`, businessId, Number(bridgeClaims.sub), Number(bridgeClaims.sub), businessId, orderId, businessId, sourceWriteToken),
+    ];
+    const results = await env.DB.batch(statements);
+    if (Number(results?.[1]?.meta?.changes || 0) !== 1) {
+      const current = await env.DB.prepare("SELECT table_number, updated_at FROM orders WHERE id = ? AND business_id = ? LIMIT 1").bind(orderId, businessId).first();
+      if (String(current?.updated_at || "") !== sourceWriteToken) {
+        if (Number(results?.[0]?.meta?.changes || 0) === 1) {
+          await env.DB.prepare("UPDATE restaurant_tables SET status = 'Available' WHERE business_id = ? AND id = ? AND lower(trim(coalesce(status, ''))) = 'occupied' AND NOT EXISTS (SELECT 1 FROM orders WHERE business_id = ? AND order_type = 'Dine-in' AND CAST(table_number AS TEXT) IN (?, ?) AND lower(trim(coalesce(status, ''))) NOT IN ('completed', 'cancelled'))")
+            .bind(businessId, Number(target.id), businessId, targetTable, String(target.id)).run();
+        }
+        throw failure(409, "The order or destination table changed. Refresh and try again.");
+      }
+    }
+    const order = await env.DB.prepare("SELECT * FROM orders WHERE id = ? AND business_id = ? LIMIT 1").bind(orderId, businessId).first();
+    if (!order || String(order.table_number) !== targetTable) throw failure(409, "The order could not be transferred. Refresh and try again.");
+    return { status: 200, success: true, order };
+  } catch (error) {
+    if (!error?.status) console.error("D1 table transfer failed", { businessId, orderId, message: String(error?.message || "Unknown D1 error").slice(0, 400) });
+    return { status: Number(error?.status) || 500, error: error?.status ? error.message : "Table transfer failed." };
+  }
+}
+
+async function transferOpenOrderItems(env, businessId, bridgeClaims, orderId, body) {
+  if (!bridgeClaims || bridgeClaims.scope !== "orders.edit_open" || Number(bridgeClaims.business_id) !== businessId) {
+    return { status: 403, error: "A signed open-order edit permission is required." };
+  }
+  try {
+    const destinationOrderId = Number(body.destinationOrderId ?? body.destination_order_id);
+    const itemIds = [...new Set((Array.isArray(body.orderItemIds) ? body.orderItemIds : Array.isArray(body.order_item_ids) ? body.order_item_ids : [])
+      .map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
+    if (!Number.isSafeInteger(destinationOrderId) || destinationOrderId <= 0 || destinationOrderId === orderId) throw failure(400, "Choose a different destination table order.");
+    if (!itemIds.length || itemIds.length > 50) throw failure(400, "Select at least one item to transfer.");
+    const [source, destination] = await Promise.all([
+      env.DB.prepare("SELECT * FROM orders WHERE id = ? AND business_id = ? LIMIT 1").bind(orderId, businessId).first(),
+      env.DB.prepare("SELECT * FROM orders WHERE id = ? AND business_id = ? LIMIT 1").bind(destinationOrderId, businessId).first(),
+    ]);
+    if (!source || !destination) throw failure(404, "Source or destination order was not found for this business.");
+    if (!isTransferableOrderStatus(source) || !isTransferableOrderStatus(destination)) throw failure(409, "Items can only be moved between open orders.");
+    if (String(source.order_type || "").toLowerCase() !== "dine-in" || String(destination.order_type || "").toLowerCase() !== "dine-in"
+      || !String(source.table_number || "").trim() || !String(destination.table_number || "").trim()) throw failure(409, "Items can only be moved between dine-in table orders.");
+    if (String(source.table_number) === String(destination.table_number)) throw failure(400, "Choose an order on a different table.");
+
+    const printed = Boolean(source.bill_printed_at || destination.bill_printed_at);
+    const transferFeature = printed ? "transfer_items_after_bill_print" : "transfer_items_before_bill_print";
+    if (!(await actorHasFeaturePermission(env, businessId, bridgeClaims.sub, transferFeature))) {
+      throw failure(403, printed ? "You do not have permission to transfer items after bill printing." : "You do not have permission to transfer items before bill printing.");
+    }
+    const payments = await env.DB.prepare("SELECT order_id, COALESCE(SUM(amount), 0) AS amount FROM payments WHERE business_id = ? AND order_id IN (?, ?) AND lower(trim(coalesce(payment_status, ''))) = 'success' GROUP BY order_id")
+      .bind(businessId, orderId, destinationOrderId).all();
+    if ((payments.results || []).some((row) => Number(row.amount) > 0.009)) throw failure(409, "Items cannot be transferred after a payment has been recorded on either order.");
+
+    const allItemsResult = await env.DB.prepare("SELECT * FROM order_items WHERE business_id = ? AND order_id IN (?, ?) ORDER BY order_id, id")
+      .bind(businessId, orderId, destinationOrderId).all();
+    const allItems = allItemsResult.results || [];
+    const sourceItems = allItems.filter((item) => Number(item.order_id) === orderId);
+    const destinationItems = allItems.filter((item) => Number(item.order_id) === destinationOrderId);
+    const selected = sourceItems.filter((item) => itemIds.includes(Number(item.id)));
+    if (selected.length !== itemIds.length) throw failure(409, "One or more selected items no longer belong to the source order.");
+    if (selected.length >= sourceItems.length) throw failure(409, "At least one item must remain on the source order.");
+    const movingSet = new Set(itemIds);
+    const nextSourceItems = sourceItems.filter((item) => !movingSet.has(Number(item.id)));
+    const nextDestinationItems = [...destinationItems, ...selected];
+    const sourceTotals = totalsForTransferredItems(source, nextSourceItems);
+    const destinationTotals = totalsForTransferredItems(destination, nextDestinationItems);
+    const sourceToken = transferWriteToken();
+    const destinationToken = transferWriteToken();
+    const selectedPlaceholders = itemIds.map(() => "?").join(",");
+    const statements = [
+      env.DB.prepare(`UPDATE order_items SET order_id = ? WHERE business_id = ? AND order_id = ? AND id IN (${selectedPlaceholders}) AND (SELECT COUNT(*) FROM order_items WHERE business_id = ? AND order_id = ? AND id IN (${selectedPlaceholders})) = ? AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND business_id = ? AND updated_at = ?) AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND business_id = ? AND updated_at = ?)`)
+        .bind(destinationOrderId, businessId, orderId, ...itemIds, businessId, orderId, ...itemIds, itemIds.length, orderId, businessId, String(source.updated_at || ""), destinationOrderId, businessId, String(destination.updated_at || "")),
+      env.DB.prepare(`UPDATE kot SET order_id = ? WHERE business_id = ? AND order_id = ? AND order_item_id IN (${selectedPlaceholders}) AND EXISTS (SELECT 1 FROM order_items i WHERE i.id = kot.order_item_id AND i.business_id = ? AND i.order_id = ?)`)
+        .bind(destinationOrderId, businessId, orderId, ...itemIds, businessId, destinationOrderId),
+      env.DB.prepare("UPDATE orders SET subtotal = ?, gst = ?, total = ?, discount = ?, updated_at = ? WHERE id = ? AND business_id = ? AND updated_at = ? AND lower(trim(coalesce(status, ''))) IN ('open', 'pending', 'preparing', 'ready') AND (SELECT COUNT(*) FROM order_items WHERE business_id = ? AND order_id = ?) = ?")
+        .bind(sourceTotals.subtotal, sourceTotals.gst, sourceTotals.total, sourceTotals.discount, sourceToken, orderId, businessId, String(source.updated_at || ""), businessId, orderId, nextSourceItems.length),
+      env.DB.prepare("UPDATE orders SET subtotal = ?, gst = ?, total = ?, discount = ?, updated_at = ? WHERE id = ? AND business_id = ? AND updated_at = ? AND lower(trim(coalesce(status, ''))) IN ('open', 'pending', 'preparing', 'ready') AND (SELECT COUNT(*) FROM order_items WHERE business_id = ? AND order_id = ?) = ?")
+        .bind(destinationTotals.subtotal, destinationTotals.gst, destinationTotals.total, destinationTotals.discount, destinationToken, destinationOrderId, businessId, String(destination.updated_at || ""), businessId, destinationOrderId, nextDestinationItems.length),
+      env.DB.prepare("INSERT INTO order_activity (order_id, event_type, description, actor, business_id, actor_user_id) VALUES (?, 'Items transferred', ?, 'Staff', ?, ?), (?, 'Items received', ?, 'Staff', ?, ?)")
+        .bind(orderId, `${selected.length} item line${selected.length === 1 ? "" : "s"} transferred to order ${destination.order_number}.`, businessId, Number(bridgeClaims.sub), destinationOrderId,
+          `${selected.length} item line${selected.length === 1 ? "" : "s"} received from order ${source.order_number}.`, businessId, Number(bridgeClaims.sub)),
+    ];
+    const results = await env.DB.batch(statements);
+    if (Number(results?.[0]?.meta?.changes || 0) !== selected.length
+      || Number(results?.[2]?.meta?.changes || 0) !== 1 || Number(results?.[3]?.meta?.changes || 0) !== 1) {
+      throw failure(409, "The orders changed during transfer. Refresh both tables and try again.");
+    }
+    const [updatedSource, updatedDestination] = await Promise.all([
+      env.DB.prepare("SELECT * FROM orders WHERE id = ? AND business_id = ? LIMIT 1").bind(orderId, businessId).first(),
+      env.DB.prepare("SELECT * FROM orders WHERE id = ? AND business_id = ? LIMIT 1").bind(destinationOrderId, businessId).first(),
+    ]);
+    if (String(updatedSource?.updated_at || "") !== sourceToken || String(updatedDestination?.updated_at || "") !== destinationToken) {
+      throw failure(409, "The transfer could not be confirmed. Refresh both tables and check the orders.");
+    }
+    return { status: 200, success: true, sourceOrder: updatedSource, destinationOrder: updatedDestination };
+  } catch (error) {
+    if (!error?.status) console.error("D1 item transfer failed", { businessId, orderId, message: String(error?.message || "Unknown D1 error").slice(0, 400) });
+    return { status: Number(error?.status) || 500, error: error?.status ? error.message : "Item transfer failed." };
+  }
+}
+
 export async function updateOpenOrder(request, env, businessId, bridgeClaims, orderId) {
   if (String(env.D1_STAGING_ORDER_WRITES_ENABLED || "").toLowerCase() !== "true") {
     return { status: 503, error: "D1 staging order writes are disabled until the write pilot is enabled." };
@@ -587,6 +768,8 @@ export async function updateOpenOrder(request, env, businessId, bridgeClaims, or
     if (raw.length > 65536) throw failure(413, "Order request is too large.");
     let body;
     try { body = JSON.parse(raw || "{}"); } catch { throw failure(400, "Invalid order update JSON."); }
+    if (body.transferTable === true) return await transferOpenOrderTable(env, businessId, bridgeClaims, orderId, body);
+    if (body.transferItems === true || body.transfer_items === true) return await transferOpenOrderItems(env, businessId, bridgeClaims, orderId, body);
     const order = await env.DB.prepare(
       "SELECT * FROM orders WHERE id = ? AND business_id = ? LIMIT 1"
     ).bind(orderId, businessId).first();
@@ -900,7 +1083,10 @@ export async function updateOpenOrder(request, env, businessId, bridgeClaims, or
       "WHERE id = ? AND business_id = ? AND EXISTS (SELECT 1 FROM orders o WHERE o.id = ? AND o.business_id = ? AND o.updated_at = ?)"
     ).bind(subtotal, gst, total, businessId, orderId, total, Number(invoice.id), businessId, orderId, businessId, updatedAt));
     if (body.createKot === true && settings.kotEnabled !== false) {
-      const kot = await buildKotStatements(env, businessId, { orderId }, { updatedAt });
+      const queueDevicePrint = channel.qrMenu
+        ? channel.kotPrintMode === "accepted"
+        : channel.kotPrintMode === "save";
+      const kot = await buildKotStatements(env, businessId, { orderId }, { updatedAt, queueDevicePrint });
       statements.push(...kot.statements);
     }
     statements.push(env.DB.prepare(

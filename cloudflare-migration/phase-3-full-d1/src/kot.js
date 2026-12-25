@@ -3,6 +3,21 @@ function moneyInt(value) {
   return Number.isSafeInteger(number) && number > 0 ? number : 0;
 }
 
+export function kotGroupRouteSql({ itemAlias = "oi", menuAlias = "m", businessIdSql = `${itemAlias}.business_id`, storedGroupSql = "", directGroupSql = "" } = {}) {
+  const itemRoute = `(SELECT route_group.id FROM kot_groups route_group, json_each(CASE WHEN json_valid(route_group.item_ids) THEN route_group.item_ids ELSE '[]' END) route_item ` +
+    `WHERE route_group.business_id = ${businessIdSql} AND route_group.active = 1 ` +
+    `AND CAST(route_item.value AS INTEGER) = ${itemAlias}.menu_id AND CAST(route_item.value AS INTEGER) > 0 ` +
+    `ORDER BY route_group.sort_order, route_group.id LIMIT 1)`;
+  const categoryRoute = `(SELECT route_group.id FROM kot_groups route_group, json_each(CASE WHEN json_valid(route_group.category_names) THEN route_group.category_names ELSE '[]' END) route_category ` +
+    `WHERE route_group.business_id = ${businessIdSql} AND route_group.active = 1 ` +
+    `AND LOWER(TRIM(CAST(route_category.value AS TEXT))) = LOWER(TRIM(COALESCE(${menuAlias}.category, ''))) ` +
+    `AND TRIM(COALESCE(${menuAlias}.category, '')) <> '' ` +
+    `ORDER BY route_group.sort_order, route_group.id LIMIT 1)`;
+  const fallbackDirectGroup = directGroupSql || `(SELECT direct_group.id FROM kot_groups direct_group ` +
+    `WHERE direct_group.id = ${menuAlias}.kot_group_id AND direct_group.business_id = ${businessIdSql} AND direct_group.active = 1 LIMIT 1)`;
+  return `COALESCE(${[storedGroupSql, itemRoute, categoryRoute, fallbackDirectGroup].filter(Boolean).join(", ")})`;
+}
+
 export async function buildKotStatements(env, businessId, target, { queueDevicePrint = true, updatedAt = null } = {}) {
   const orderId = moneyInt(target?.orderId);
   const orderNumber = String(target?.orderNumber || "").trim().slice(0, 80);
@@ -18,10 +33,11 @@ export async function buildKotStatements(env, businessId, target, { queueDeviceP
   const orderWhere = orderId ? "o.id = ?" : "o.order_number = ?";
   const orderValue = orderId || orderNumber;
   const updatedGuard = updatedAt ? " AND o.updated_at = ?" : "";
+  const kotGroupIdSql = kotGroupRouteSql();
 
   const statements = [env.DB.prepare(
     "INSERT INTO kot (order_id, item_name, quantity, status, kot_group_id, business_id, options, order_item_id, ticket_number) " +
-    "SELECT oi.order_id, oi.item_name, oi.quantity, 'Pending', m.kot_group_id, oi.business_id, oi.options, oi.id, ? " +
+    "SELECT oi.order_id, oi.item_name, oi.quantity, 'Pending', " + kotGroupIdSql + ", oi.business_id, oi.options, oi.id, ? " +
     "FROM orders o JOIN order_items oi ON oi.order_id = o.id AND oi.business_id = o.business_id " +
     "LEFT JOIN menu m ON m.id = oi.menu_id AND m.business_id = oi.business_id " +
      "WHERE o.business_id = ? AND " + orderWhere + updatedGuard + " " +

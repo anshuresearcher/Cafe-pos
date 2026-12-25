@@ -40,9 +40,67 @@ const completedJoin = "JOIN orders o ON o.id=p.order_id AND o.business_id=p.busi
 
 export async function handleReports(env, businessId, path, url) {
   const report = path.split("/").at(-1);
-  const r = dateRange(url, report === "advanced" ? "month" : "today");
+  const r = dateRange(url, ["advanced", "qr-feedback"].includes(report) ? "month" : "today");
   if (r.error) return response({ error: r.error }, 400);
   const { start, end, istFrom, istTo } = r;
+
+  if (report === "qr-feedback") {
+    if (url.searchParams.get("view") === "details") {
+      const requestedPage = Number(url.searchParams.get("page") || 1);
+      const page = Number.isSafeInteger(requestedPage) ? Math.max(1, Math.min(10000, requestedPage)) : 1;
+      const pageSize = 20;
+      const result = await env.DB.prepare(
+        "SELECT f.id, f.order_id, o.order_number, f.rating, f.categories_json, f.follow_up, f.comment, f.created_at " +
+        "FROM qr_order_feedback f JOIN orders o ON o.id = f.order_id AND o.business_id = f.business_id " +
+        "WHERE f.business_id = ? AND datetime(f.created_at) >= datetime(?) AND datetime(f.created_at) < datetime(?) " +
+        "ORDER BY datetime(f.created_at) DESC, f.id DESC LIMIT ? OFFSET ?"
+      ).bind(businessId, start, end, pageSize + 1, (page - 1) * pageSize).all();
+      const rows = result.results || [];
+      return response({
+        page,
+        pageSize,
+        hasMore: rows.length > pageSize,
+        feedback: rows.slice(0, pageSize).map((row) => {
+          let categories = [];
+          try {
+            const parsed = JSON.parse(String(row.categories_json || "[]"));
+            if (Array.isArray(parsed)) categories = parsed.map((value) => String(value || "")).filter(Boolean).slice(0, 5);
+          } catch { /* Keep malformed legacy category data out of the report. */ }
+          return { ...row, rating: Number(row.rating || 0), categories };
+        }),
+      });
+    }
+
+    const [summary, categories] = await Promise.all([
+      env.DB.prepare(
+        "SELECT COUNT(*) AS response_count, ROUND(COALESCE(AVG(rating), 0), 2) AS average_rating, " +
+        "SUM(CASE WHEN rating = 1 THEN 1 ELSE 0 END) AS rating_1, " +
+        "SUM(CASE WHEN rating = 2 THEN 1 ELSE 0 END) AS rating_2, " +
+        "SUM(CASE WHEN rating = 3 THEN 1 ELSE 0 END) AS rating_3, " +
+        "SUM(CASE WHEN rating = 4 THEN 1 ELSE 0 END) AS rating_4, " +
+        "SUM(CASE WHEN rating = 5 THEN 1 ELSE 0 END) AS rating_5 " +
+        "FROM qr_order_feedback WHERE business_id = ? AND datetime(created_at) >= datetime(?) AND datetime(created_at) < datetime(?)"
+      ).bind(businessId, start, end).first(),
+      env.DB.prepare(
+        "SELECT category.value AS category, COUNT(*) AS mentions " +
+        "FROM qr_order_feedback f, json_each(f.categories_json) AS category " +
+        "WHERE f.business_id = ? AND datetime(f.created_at) >= datetime(?) AND datetime(f.created_at) < datetime(?) " +
+        "GROUP BY category.value ORDER BY mentions DESC, category.value LIMIT 8"
+      ).bind(businessId, start, end).all(),
+    ]);
+    const count = Number(summary?.response_count || 0);
+    const positive = Number(summary?.rating_4 || 0) + Number(summary?.rating_5 || 0);
+    return response({
+      range: r.range,
+      from: istFrom,
+      to: istTo,
+      responseCount: count,
+      averageRating: Number(summary?.average_rating || 0),
+      positiveRate: count ? Math.round((positive / count) * 100) : 0,
+      ratingDistribution: [1, 2, 3, 4, 5].map((rating) => ({ rating, count: Number(summary?.[`rating_${rating}`] || 0) })),
+      categories: (categories.results || []).map((row) => ({ category: String(row.category || ""), mentions: Number(row.mentions || 0) })),
+    });
+  }
 
   if (report === "summary") {
     const sales = await env.DB.prepare(`SELECT COALESCE(SUM(p.amount),0) AS total_sales,COUNT(DISTINCT p.order_id) AS total_orders FROM payments p ${completedJoin} WHERE ${paidWhere}`).bind(businessId,start,end).first();

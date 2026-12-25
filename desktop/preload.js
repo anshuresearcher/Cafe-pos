@@ -32,6 +32,7 @@ contextBridge.exposeInMainWorld("cafePOSDesktop", Object.freeze({
     saveReceiptPdf: payload => ipcRenderer.invoke("desktop:save-receipt-pdf", payload),
     printReceipt: payload => ipcRenderer.invoke("desktop:print-receipt", payload),
     notifyIncomingOrder: payload => ipcRenderer.invoke("desktop:notify-incoming-order", payload),
+    notifyTableServiceAlert: payload => ipcRenderer.invoke("desktop:notify-table-service-alert", payload),
     onOrderNotificationClick,
     speakHindiAlert: text => ipcRenderer.invoke("desktop:speak-hindi-alert", String(text || "")),
     cancelHindiAlert: () => ipcRenderer.send("desktop:cancel-hindi-alert"),

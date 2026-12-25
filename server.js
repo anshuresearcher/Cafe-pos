@@ -186,6 +186,7 @@ const publicRateLimiters = {
     supportLogin: createPublicRateLimiter('support-login', 15 * 60 * 1000, 5),
     registration: createPublicRateLimiter('registration', 60 * 60 * 1000, 5),
     qrOrder: createPublicRateLimiter('qr-order', 10 * 60 * 1000, 20),
+    qrFeedback: createPublicRateLimiter('qr-feedback', 60 * 60 * 1000, 10),
     qrOtpSend: createPublicRateLimiter('qr-otp-send', 10 * 60 * 1000, 5),
     qrOtpVerify: createPublicRateLimiter('qr-otp-verify', 10 * 60 * 1000, 20),
     qrAnalytics: createPublicRateLimiter('qr-analytics', 10 * 60 * 1000, 240),
@@ -210,6 +211,7 @@ app.use((req, res, next) => {
     else if (method === 'POST' && route === '/api/public/register-business') limiter = publicRateLimiters.registration;
     else if (method === 'POST' && route === '/api/public/device/register') limiter = publicRateLimiters.deviceRegistration;
     else if (method === 'POST' && /^\/public-menu\/[a-f0-9]{48}\/orders$/i.test(route)) limiter = publicRateLimiters.qrOrder;
+    else if (method === 'POST' && /^\/public-menu\/[a-f0-9]{48}\/orders\/\d+\/feedback$/i.test(route)) limiter = publicRateLimiters.qrFeedback;
     else if (method === 'POST' && /^\/public-menu\/[a-f0-9]{48}\/otp\/send$/i.test(route)) limiter = publicRateLimiters.qrOtpSend;
     else if (method === 'POST' && /^\/public-menu\/[a-f0-9]{48}\/otp\/verify$/i.test(route)) limiter = publicRateLimiters.qrOtpVerify;
     else if (method === 'POST' && /^\/public-menu\/[a-f0-9]{48}\/analytics$/i.test(route)) limiter = publicRateLimiters.qrAnalytics;
@@ -1263,16 +1265,26 @@ async function featurePermissionsForRequest(req) {
         }
         const isClosed = String(state?.status || "").toLowerCase() === "completed";
         const billPrinted = Boolean(state?.bill_printed_at);
+        let transferItemsPrinted = billPrinted;
+        const destinationOrderId = Number(body.destinationOrderId || body.destination_order_id || 0);
+        if ((body.transferItems === true || body.transfer_items === true) && Number.isSafeInteger(destinationOrderId) && destinationOrderId > 0) {
+            if (d1StagingPosEnabledForRequest(req)) {
+                const destinationState = await fetchD1StagingPos(req, "pos/orders/" + destinationOrderId, "orders.view");
+                if (destinationState.status >= 200 && destinationState.status < 300) transferItemsPrinted = transferItemsPrinted || Boolean(destinationState.body?.order?.bill_printed_at);
+                else if (destinationState.status !== 404) throw new Error("Could not verify the destination order permissions in D1.");
+            } else {
+                const destinationState = await pool.query("SELECT bill_printed_at FROM orders WHERE id=$1 AND business_id=$2", [destinationOrderId, Number(req.user.business_id)]);
+                transferItemsPrinted = transferItemsPrinted || Boolean(destinationState.rows[0]?.bill_printed_at);
+            }
+        }
         if (isClosed) add("update_closed_orders");
         if (billPrinted) {
             if (body.items !== undefined || body.orderType !== undefined || body.tableNumber !== undefined) add("edit_order_after_print");
             if (body.customerId !== undefined && Number(body.customerId || 0) !== Number(state?.customer_id || 0)) add("edit_customer_after_bill_print");
             if (hasDiscount || body.marketingDealId !== undefined) add("edit_coupons_offers_after_bill_print");
             if (body.chargeAdjustmentId || body.charge_amount !== undefined || body.chargeOverride === true || body.charge_override === true) add("edit_charge_after_bill_print");
-            if (body.transferItems === true || body.transfer_items === true) add("transfer_items_after_bill_print");
-        } else if (body.transferItems === true || body.transfer_items === true) {
-            add("transfer_items_before_bill_print");
         }
+        if (body.transferItems === true || body.transfer_items === true) add(transferItemsPrinted ? "transfer_items_after_bill_print" : "transfer_items_before_bill_print");
         if (state?.public_tracking_token && body.items !== undefined) add("edit_online_orders_uneditable_sale_items");
     }
     if (path === "/settings/sales-channels" && isWrite) add("pos_preferences");
@@ -2300,7 +2312,8 @@ app.use("/public-menu", async (req, res, next) => {
     const token = match[1];
     const suffix = match[2] || "";
     const supported = (req.method === "GET" && (["", "push-config"].includes(suffix) || /^orders\/\d+$/.test(suffix)))
-        || (req.method === "POST" && ["", "analytics", "service-requests", "push-subscriptions", "orders", "orders/statuses"].includes(suffix));
+        || (req.method === "POST" && ["", "analytics", "service-requests", "push-subscriptions", "orders", "orders/statuses"].includes(suffix))
+        || (req.method === "POST" && /^orders\/\d+\/feedback$/.test(suffix));
     if (!supported) {
         const marker = await fetchD1StagingPublicMenu(`/public-menu/${token}/route-status`, "GET");
         if (!localProductionD1Mode && !marker.tokenKnown && !d1StagingBusinessIdAllowed(await d1StagingPublicBusinessId(token))) return next();
@@ -3875,7 +3888,7 @@ function d1StagingPosRoute(req) {
     if (kotItemPath && method === "PUT") return { endpoint: "pos/kot/" + kotItemPath[1], scope: "kitchen.edit" };
     if (path === "/orders/qr-notifications" && method === "GET") return { endpoint: "pos/orders/qr-notifications", scope: req.user?.permissions?.["orders.view"] === true ? "orders.view" : "kitchen.view" };
     if (path === "/qr-service-requests" && method === "GET") return { endpoint: "pos/qr-service-requests", scope: "qr_service_requests.view" };
-    const reportPath = path.match(/^\/reports\/(summary|payments|best-items|category|order-type|daily|gst|sale-items-by-transaction|qr-menu-analytics|order-activity|kitchen-prep-times|sales-audit|order-categories|sales-summary|advanced)$/);
+    const reportPath = path.match(/^\/reports\/(summary|payments|best-items|category|order-type|daily|gst|sale-items-by-transaction|qr-menu-analytics|qr-feedback|order-activity|kitchen-prep-times|sales-audit|order-categories|sales-summary|advanced)$/);
     if (reportPath && method === "GET") return { endpoint: "pos/reports/" + reportPath[1], scope: "reports.view" };
     if (path === "/invoices" && method === "GET") return { endpoint: "pos/invoices", scope: "payments.view", allPages: true };
     if (path === "/invoices" && method === "POST") return { endpoint: "pos/invoices", scope: "payments.create" };
@@ -4208,6 +4221,16 @@ app.use("/api", async (req, res, next) => {
             const orderStatus = String(existingOrder.status || "").toLowerCase();
             const isQrOrder = Boolean(existingOrder.is_qr_order || existingOrder.public_tracking_token) || /^QR-/i.test(String(existingOrder.order_number || ""));
             if (orderStatus === "cancelled") return res.status(409).json({ error: "Cancelled orders cannot be edited." });
+            const isTransferRequest = body.transferTable === true || body.transferItems === true || body.transfer_items === true;
+            if (isTransferRequest) {
+                if (checkout) return res.status(400).json({ error: "Save or transfer the order before starting checkout." });
+                if (!canEditOpen) return res.status(403).json({ error: "You do not have permission to transfer this open order." });
+                if (!["open", "pending", "preparing", "ready"].includes(orderStatus)) {
+                    return res.status(409).json({ error: "Only open orders can be transferred." });
+                }
+                const transferred = await fetchD1StagingPos(req, "pos/orders/" + route.orderId, "orders.edit_open", { method: "PUT", body });
+                return res.status(transferred.status).json(transferred.body);
+            }
             if (orderStatus === "completed") {
                 const canEditThisBill = existingOrder.bill_printed_at ? (canEditAfterPrint || canEditClosed) : canEditClosed;
                 if (!canEditThisBill) {

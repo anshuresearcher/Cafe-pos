@@ -1,3 +1,5 @@
+import { kotGroupRouteSql } from "./kot.js";
+
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "private, no-store" } });
 }
@@ -36,7 +38,11 @@ function kotRange(url) {
   return { start: utc(first), end: utc(after) };
 }
 
-const ITEM_FIELDS = "k.id,k.business_id,k.order_id,k.item_name,k.quantity,k.status,k.created_at,k.kot_group_id,k.options,k.cancelled_quantity,k.ticket_number";
+const RESOLVED_KOT_GROUP_SQL = kotGroupRouteSql({
+  businessIdSql: "k.business_id",
+  storedGroupSql: "(SELECT saved_group.id FROM kot_groups saved_group WHERE saved_group.id=k.kot_group_id AND saved_group.business_id=k.business_id LIMIT 1)"
+});
+const ITEM_FIELDS = `k.id,k.business_id,k.order_id,k.item_name,k.quantity,k.status,k.created_at,${RESOLVED_KOT_GROUP_SQL} AS kot_group_id,k.options,k.cancelled_quantity,k.ticket_number`;
 const ORDER_FIELDS = "o.order_number,o.order_type,o.table_number,o.pax,o.notes AS order_notes,o.status AS order_status";
 
 export async function handleKotTickets(env, businessId, url) {
@@ -53,7 +59,9 @@ export async function handleKotTickets(env, businessId, url) {
         p.bluetooth_name AS printer_bluetooth_name,p.service_uuid AS printer_service_uuid,
         p.characteristic_uuid AS printer_characteristic_uuid,p.paper_width AS printer_paper_width,${ORDER_FIELDS}
        FROM kot k JOIN orders o ON k.order_id=o.id AND k.business_id=o.business_id
-       LEFT JOIN kot_groups kg ON kg.id=k.kot_group_id AND kg.business_id=o.business_id
+        LEFT JOIN order_items oi ON oi.id=k.order_item_id AND oi.business_id=k.business_id
+        LEFT JOIN menu m ON m.id=oi.menu_id AND m.business_id=k.business_id
+        LEFT JOIN kot_groups kg ON kg.id=${RESOLVED_KOT_GROUP_SQL} AND kg.business_id=o.business_id
        LEFT JOIN printers p ON p.id=kg.printer_id AND p.business_id=o.business_id
        WHERE k.business_id=? AND k.order_id=? AND k.created_at>=datetime(?) AND k.created_at<datetime(?)
        ORDER BY k.created_at DESC,k.id DESC`
@@ -66,7 +74,9 @@ export async function handleKotTickets(env, businessId, url) {
     const result = await env.DB.prepare(
       `SELECT ${ITEM_FIELDS},kg.name AS kot_group_name,kg.station AS kot_group_station,${ORDER_FIELDS}
        FROM kot k JOIN orders o ON k.order_id=o.id AND k.business_id=o.business_id
-       LEFT JOIN kot_groups kg ON kg.id=k.kot_group_id AND kg.business_id=o.business_id
+       LEFT JOIN order_items oi ON oi.id=k.order_item_id AND oi.business_id=k.business_id
+       LEFT JOIN menu m ON m.id=oi.menu_id AND m.business_id=k.business_id
+       LEFT JOIN kot_groups kg ON kg.id=${RESOLVED_KOT_GROUP_SQL} AND kg.business_id=o.business_id
        WHERE k.business_id=? AND k.created_at>=datetime(?) AND k.created_at<datetime(?)
        ORDER BY k.created_at DESC,k.id DESC`
     ).bind(businessId, bounds.start, bounds.end).all();
@@ -97,7 +107,9 @@ export async function handleKotTickets(env, businessId, url) {
       FROM ticket_page page JOIN kot k ON k.business_id=? AND k.order_id=page.order_id AND k.ticket_number=page.ticket_number
        AND k.created_at>=datetime(?) AND k.created_at<datetime(?)
       JOIN orders o ON o.id=k.order_id AND o.business_id=?
-      LEFT JOIN kot_groups kg ON kg.id=k.kot_group_id AND kg.business_id=?
+       LEFT JOIN order_items oi ON oi.id=k.order_item_id AND oi.business_id=k.business_id
+       LEFT JOIN menu m ON m.id=oi.menu_id AND m.business_id=k.business_id
+       LEFT JOIN kot_groups kg ON kg.id=${RESOLVED_KOT_GROUP_SQL} AND kg.business_id=?
     )
     SELECT COALESCE((SELECT json_group_array(json(item_json)) FROM (
       SELECT json_object('id',id,'business_id',business_id,'order_id',order_id,'item_name',item_name,'quantity',quantity,'status',status,

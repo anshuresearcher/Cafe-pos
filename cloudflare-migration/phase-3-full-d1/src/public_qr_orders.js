@@ -39,19 +39,10 @@ function normalizeGuestCustomer(value) {
   const name = String(source.name || "").trim();
   const rawPhone = String(source.phone || "").trim();
   const digits = rawPhone.replace(/\D/g, "");
-  const phone = (rawPhone.startsWith("+") ? "+" : "") + digits;
-  const email = String(source.email || "").trim();
-  const birthDate = String(source.birthDate || source.birth_date || "").trim();
+  const phone = digits;
   if (!name || name.length > 100) throw fail(400, "Enter your name (up to 100 characters).");
-  if (!/^\+?[\d\s().-]+$/.test(rawPhone) || digits.length < 6 || digits.length > 15) throw fail(400, "Enter a valid phone or WhatsApp number.");
-  if (email && (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) throw fail(400, "Enter a valid email address or leave it blank.");
-  if (birthDate) {
-    const parsed = new Date(birthDate + "T00:00:00.000Z");
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(birthDate) || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== birthDate || parsed.getTime() > Date.now()) {
-      throw fail(400, "Enter a valid birthday or leave it blank.");
-    }
-  }
-  return { name, phone, email: email || null, birthDate: birthDate || null, digits };
+  if (!/^\+?[\d\s().-]+$/.test(rawPhone) || digits.length !== 10) throw fail(400, "Enter a valid 10-digit mobile number.");
+  return { name, phone, digits };
 }
 
 function sessionKeyFor(businessId, token, sessionId) {
@@ -182,18 +173,22 @@ async function tableQrLicensed(env, businessId) {
 }
 
 async function upsertGuestCustomer(env, businessId, customer) {
-  const rows = await env.DB.prepare("SELECT id, name, phone, email, birth_date FROM customers WHERE business_id = ? ORDER BY id LIMIT 10000").bind(businessId).all();
-  const existing = (rows.results || []).find((row) => String(row.phone || "").replace(/\D/g, "") === customer.digits);
+  const existing = await env.DB.prepare(
+    "SELECT id FROM (SELECT id, REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(phone, '+', ''), ' ', ''), '-', ''), '(', ''), ')', ''), '.', '') AS phone_digits " +
+    "FROM customers WHERE business_id = ?) AS customer_phone " +
+    "WHERE phone_digits = ? OR (length(phone_digits) = 12 AND substr(phone_digits, 1, 2) = '91' AND substr(phone_digits, 3) = ?) " +
+    "OR (length(phone_digits) = 11 AND substr(phone_digits, 1, 1) = '0' AND substr(phone_digits, 2) = ?) " +
+    "ORDER BY id LIMIT 1"
+  ).bind(businessId, customer.digits, customer.digits, customer.digits).first();
   if (existing) {
     await env.DB.prepare(
-      "UPDATE customers SET name = COALESCE(NULLIF(TRIM(name), ''), ?), email = COALESCE(NULLIF(TRIM(email), ''), ?), " +
-      "birth_date = COALESCE(birth_date, ?) WHERE id = ? AND business_id = ?"
-    ).bind(customer.name, customer.email, customer.birthDate, Number(existing.id), businessId).run();
+      "UPDATE customers SET name = COALESCE(NULLIF(TRIM(name), ''), ?) WHERE id = ? AND business_id = ?"
+    ).bind(customer.name, Number(existing.id), businessId).run();
     return Number(existing.id);
   }
   const inserted = await env.DB.prepare(
-    "INSERT INTO customers (name, phone, email, birth_date, business_id) VALUES (?, ?, ?, ?, ?) RETURNING id"
-  ).bind(customer.name, customer.phone, customer.email, customer.birthDate, businessId).first();
+    "INSERT INTO customers (name, phone, business_id) VALUES (?, ?, ?) RETURNING id"
+  ).bind(customer.name, customer.phone, businessId).first();
   if (!inserted?.id) throw fail(500, "Could not save guest details.");
   return Number(inserted.id);
 }
@@ -277,6 +272,8 @@ export async function createPublicQrOrder(env, businessId, token, input) {
     const linkTableNumber = String(input.linkTableNumber || "").trim();
     const tableNumber = String(input.tableNumber || input.table_number || "").trim();
     const requestedOrderType = String(input.orderType || "dine-in").toLowerCase();
+    const requestKey = String(input.idempotencyKey || "").trim().toLowerCase();
+    if (requestKey && !/^[a-f0-9]{32,64}$/.test(requestKey)) throw fail(400, "Invalid order request key.");
     if (input.promotionId || input.marketingDealId || (input.discount !== undefined && Number(input.discount) !== 0)) throw fail(400, "Offers are display-only and cannot be applied to QR orders.");
     if (!["dine-in", "takeaway"].includes(requestedOrderType)) throw fail(400, "Choose Dine in or Takeaway.");
     const orderType = requestedOrderType === "takeaway" ? "Takeaway" : "Dine-in";
@@ -290,6 +287,18 @@ export async function createPublicQrOrder(env, businessId, token, input) {
       "FROM public_menu_settings s JOIN businesses b ON b.id = s.business_id WHERE s.token = ? LIMIT 1"
     ).bind(String(token)).first();
     if (!publication || Number(publication.business_id) !== businessId || !Boolean(publication.enabled) || !(await tableQrLicensed(env, businessId))) throw fail(404, "This QR menu is not currently accepting orders.");
+    if (requestKey) {
+      const saved = await env.DB.prepare(
+        "SELECT o.id, o.order_number, o.order_type, o.table_number, o.total, o.status, o.public_tracking_token, " +
+        "r.appended, r.ticket_number FROM qr_order_idempotency r " +
+        "JOIN orders o ON o.id = r.order_id AND o.business_id = r.business_id " +
+        "WHERE r.business_id = ? AND r.request_key = ? LIMIT 1"
+      ).bind(businessId, requestKey).first();
+      if (saved) return { status: 200, success: true, appended: Boolean(saved.appended), ticketNumber: saved.ticket_number || null,
+        orderId: Number(saved.id), orderNumber: saved.order_number, tableNumber: saved.table_number,
+        sourceTableNumber: String(saved.table_number || ""), orderType: saved.order_type, total: Number(saved.total || 0),
+        orderStatus: saved.status, trackingToken: saved.public_tracking_token };
+    }
     const settingsRow = await env.DB.prepare("SELECT settings FROM app_settings WHERE business_id = ? LIMIT 1").bind(businessId).first();
     const settings = parseJson(settingsRow?.settings, {});
     const availability = qrOrderingState(publication, settings.restaurantName || publication.business_name);
@@ -404,6 +413,11 @@ export async function createPublicQrOrder(env, businessId, token, input) {
         ticketNumber = kot.ticketNumber;
         statements.push(...kot.statements);
       }
+      if (requestKey) statements.push(env.DB.prepare(
+        "INSERT INTO qr_order_idempotency (business_id, request_key, order_id, appended, ticket_number) " +
+        "SELECT ?, ?, id, 1, ? FROM orders WHERE business_id = ? AND id = ? " +
+        "ON CONFLICT (business_id, request_key) DO NOTHING"
+      ).bind(businessId, requestKey, ticketNumber === null ? null : String(ticketNumber), businessId, Number(current.id)));
       await env.DB.batch(statements);
       const updated = await env.DB.prepare("SELECT total, status FROM orders WHERE id = ? AND business_id = ? LIMIT 1").bind(Number(current.id), businessId).first();
       return { status: 201, success: true, appended: true, ticketNumber, orderId: Number(current.id), orderNumber: current.order_number,
@@ -433,6 +447,11 @@ export async function createPublicQrOrder(env, businessId, token, input) {
       "SELECT ?, ?, 'order_placed', ?, id FROM orders WHERE business_id = ? AND order_number = ?"
     ).bind(businessId, sessionKey, orderLines.reduce((sum, item) => sum + item.quantity, 0), businessId, generated.orderNumber));
     if (orderType === "Dine-in") statements.push(env.DB.prepare("UPDATE restaurant_tables SET status = 'Occupied' WHERE business_id = ? AND CAST(table_number AS TEXT) = ?").bind(businessId, String(table.table_number)));
+    if (requestKey) statements.push(env.DB.prepare(
+      "INSERT INTO qr_order_idempotency (business_id, request_key, order_id, appended, ticket_number) " +
+      "SELECT ?, ?, id, 0, NULL FROM orders WHERE business_id = ? AND order_number = ? " +
+      "ON CONFLICT (business_id, request_key) DO NOTHING"
+    ).bind(businessId, requestKey, businessId, generated.orderNumber));
     await env.DB.batch(statements);
     const order = await env.DB.prepare("SELECT id, order_number, table_number, total, status FROM orders WHERE business_id = ? AND order_number = ? LIMIT 1").bind(businessId, generated.orderNumber).first();
     if (!order) throw fail(500, "Could not save the QR order.");

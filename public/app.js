@@ -152,6 +152,8 @@ let billingAdjustments = [];
 let billingOverrideBaseline = { discount: null, charge: null };
 let billingDiscountReasonPromptContext = null;
 let billingDiscountSelectionSnapshot = null;
+let billingDiscountOverridePercent = null;
+let billingDiscountOverrideEditorState = null;
 let currentPayments = [];
 let accessUsers = [];
 let accessProfiles = [];
@@ -1232,7 +1234,11 @@ function applyPermissionsToUI(){
     });
 
     const billingKotButton=document.getElementById("billingKotBtn");
-    if(billingKotButton)billingKotButton.hidden=!hasPermission("kitchen","print")||appSettings.kotEnabled===false;
+    if(billingKotButton){
+        const unavailable=appSettings.kotEnabled===false||!hasPermission("kitchen","print");
+        billingKotButton.hidden=false;
+        billingKotButton.title=appSettings.kotEnabled===false?"KOT is disabled in Settings.":unavailable?"KOT print permission is required.":"Print KOT manually";
+    }
 
     const loyaltySection = document.getElementById("loyalty");
     const loyaltyCard = document.getElementById("marketingLoyaltyFeatureCard");
@@ -1504,6 +1510,13 @@ async function startAuthenticatedApp(){
     startSessionHeartbeat();
     startReservationAutoRefresh();
     startDashboardAutoRefresh();
+    // The Dashboard is active by default on sign-in, so its normal showPage hook
+    // does not run until the user navigates away and returns. Load its insights
+    // here as well so the first Dashboard view is complete.
+    if (document.getElementById("dashboard")?.classList.contains("active-page") && hasPermission("dashboard", "view")) {
+        loadQrFeedbackDashboard();
+        loadQrMenuAnalyticsDashboard();
+    }
     setupDesktopOrderNotifications();
     startPOSQrOrderAlerts();
     startQrTableServiceAlerts();
@@ -1771,16 +1784,30 @@ const SETTINGS_FEATURES = [
     { key: "discount-charges", title: "Discount & Charges", icon: "％", description: "Create item-level and order-level discounts, plus service charge rules." }
 ];
 
-function initializeSettingsModuleCards() {
-    const overview = document.getElementById("settingsModuleOverview");
-    if (!overview || overview.dataset.ready === "true") return;
-    overview.innerHTML = SETTINGS_FEATURES.map(feature => `
-        <button type="button" class="module-navigation-card" onclick="showSettingsFeature('${feature.key}')">
-            <span class="module-card-icon">${feature.icon}</span>
-            <span class="module-card-copy"><strong>${esc(feature.title)}</strong><span>${esc(feature.description)}</span></span>
-            <span class="module-card-arrow" aria-hidden="true">›</span>
-        </button>`).join("");
-    overview.dataset.ready = "true";
+function initializeSettingsModuleCards(){
+    const overview=document.getElementById("settingsModuleOverview");
+    if(!overview||overview.dataset.ready==="true")return;
+    const groups=[
+        {title:"Business",keys:["restaurant-profile","general-currency","operations"]},
+        {title:"Charges & Discounts",keys:["discount-charges","discount-reasons","non-chargeable"]},
+        {title:"Billing & Payments",keys:["payment-modes","bill-template","gst","billing-rules"]},
+        {title:"POS & Orders",keys:["pos-preferences","sales-channels","customer-details","table-areas","cancellation-reasons"]},
+        {title:"Kitchen & Printing",keys:["kitchen-kot","thermal-printer","printer-receipt"]},
+        {title:"Notifications & Experience",keys:["alerts-customer-experience"]},
+        {title:"System",keys:["appearance","data-admin"]}
+    ];
+    const byKey=new Map(SETTINGS_FEATURES.map(feature=>[feature.key,feature]));
+    const used=new Set();
+    const row=feature=>`<button type="button" class="settings-directory-row" onclick="showSettingsFeature('${feature.key}')"><strong>${esc(feature.title)}</strong><span>${esc(feature.description)}</span></button>`;
+    const sections=groups.map(group=>{
+        const features=group.keys.map(key=>byKey.get(key)).filter(Boolean);
+        features.forEach(feature=>used.add(feature.key));
+        return features.length?`<section class="settings-directory-group"><h3>${esc(group.title)}</h3><div>${features.map(row).join("")}</div></section>`:"";
+    });
+    const remaining=SETTINGS_FEATURES.filter(feature=>!used.has(feature.key));
+    if(remaining.length)sections.push(`<section class="settings-directory-group"><h3>Other settings</h3><div>${remaining.map(row).join("")}</div></section>`);
+    overview.innerHTML=sections.join("");
+    overview.dataset.ready="true";
 }
 
 function showSettingsFeature(featureKey = "") {
@@ -1885,11 +1912,12 @@ function renderTableAreaSelects() {
 }
 
 function renderTableViewAreaFilters() {
-    const filters = document.getElementById("tableViewAreaFilters");
-    if (!filters) return;
-    const options = [{ id: "all", name: "All areas" }, ...appSettings.tableAreas];
+    const select = document.getElementById("tableViewAreaFilters");
+    if (!select) return;
+    const options = [{ id: "all", name: "All Tables" }, ...appSettings.tableAreas];
     if (!options.some(area => area.id === tableViewAreaFilter)) tableViewAreaFilter = "all";
-    filters.innerHTML = options.map(area => `<button type="button" class="${area.id === tableViewAreaFilter ? "active" : ""}" data-table-area-filter="${esc(area.id)}" aria-pressed="${area.id === tableViewAreaFilter}" onclick="setTableViewAreaFilter('${esc(area.id)}')">${esc(area.name)}${area.id === "all" ? ` <span>${(restaurantTables || []).length}</span>` : ` <span>${(restaurantTables || []).filter(table => String(table.area_id || "") === area.id).length}</span>`}</button>`).join("");
+    select.innerHTML = options.map(area => `<option value="${esc(area.id)}">${esc(area.name)}</option>`).join("");
+    select.value = tableViewAreaFilter;
 }
 
 function showMenuModuleView(view = "overview") {
@@ -1976,7 +2004,6 @@ function showSalesReportView(reportKey = "overview") {
         gst: { title: "GST / Tax Report", description: "Taxable sales and GST collected.", body: "reportGstBody" },
         "sale-items-transaction": { title: "Sale Items by Transaction", description: "Review every sold item under its completed transaction and export the details.", body: "saleItemsTransactionBody" },
         audit: { title: "Sale Transaction Audit", description: "Review completed and voided transactions by order with invoice, payment, tax and balance details.", body: "salesAuditBody" },
-        "qr-analytics": { title: "QR Menu Analytics", description: "Review QR menu views, guest activity, popular items and abandoned carts over the last 30 days.", body: "qrPopularItemsBody" },
         "order-activity": { title: "Order Activity Audit", description: "Review edits, cancellations, discounts, payments and staff actions recorded against orders.", body: "orderActivityAuditBody" },
         discounts: { title: "Discounted Orders", description: "Completed orders that used a discount.", body: "reportDiscountOrdersBody" },
         "non-chargeable": { title: "Non-chargeable Orders", description: "Completed orders recorded without payment.", body: "reportNonChargeableOrdersBody" }
@@ -1995,31 +2022,60 @@ function showSalesReportView(reportKey = "overview") {
         panel.hidden = !selected || key !== reportKey;
     });
     if (reportKey === "sale-items-transaction") loadSaleItemsByTransactionReport();
-    if (reportKey === "qr-analytics") loadQrMenuAnalyticsReport();
     if (reportKey === "order-activity") loadOrderActivityAuditReport();
 }
 
-async function loadQrMenuAnalyticsReport() {
-    const status = document.getElementById("qrAnalyticsStatus");
-    const body = document.getElementById("qrPopularItemsBody");
-    if (status) status.textContent = "Loading the last 30 days of QR menu activity…";
-    if (body) body.innerHTML = '<tr><td colspan="4">Loading popular items…</td></tr>';
+let qrMenuAnalyticsDashboardPending = false;
+async function loadQrMenuAnalyticsDashboard(manualRefresh = false) {
+    const panel = document.getElementById("qrMenuAnalyticsDashboard");
+    if (!panel) return;
+    if (!currentUser || !hasPermission("reports", "view")) { panel.hidden = true; return; }
+    panel.hidden = false;
+    if (qrMenuAnalyticsDashboardPending) return;
+    const status = document.getElementById("qrMenuAnalyticsStatus");
+    const refresh = document.getElementById("qrMenuAnalyticsRefresh");
+    const funnel = document.getElementById("qrMenuAnalyticsFunnel");
+    const popular = document.getElementById("qrMenuAnalyticsPopular");
+    qrMenuAnalyticsDashboardPending = true;
+    if (refresh) refresh.disabled = true;
+    if (status) status.textContent = "Loading QR activity for the last 30 days…";
     try {
         const result = await api("/reports/qr-menu-analytics");
         const summary = result.summary || {};
-        setText("qrAnalyticsViews", Number(summary.menuViews || 0).toLocaleString());
-        setText("qrAnalyticsVisitors", Number(summary.uniqueVisitors || 0).toLocaleString());
-        setText("qrAnalyticsCarts", Number(summary.cartsStarted || 0).toLocaleString());
-        setText("qrAnalyticsCheckouts", Number(summary.checkoutStarts || 0).toLocaleString());
-        setText("qrAnalyticsOrders", Number(summary.qrOrders || 0).toLocaleString());
-        setText("qrAnalyticsAbandoned", Number(summary.abandonedCarts || 0).toLocaleString());
-        setText("qrAnalyticsConversion", `${Number(summary.conversionRate || 0).toFixed(1)}%`);
-        const items = Array.isArray(result.popularItems) ? result.popularItems : [];
-        if (body) body.innerHTML = items.length ? items.map(item => `<tr><td><strong>${esc(item.item_name || "Item")}</strong></td><td>${esc(item.category || "—")}</td><td>${Number(item.quantity_sold || 0).toLocaleString()}</td><td>${money(item.sales)}</td></tr>`).join("") : '<tr><td colspan="4">No QR orders found in the last 30 days.</td></tr>';
-        if (status) status.textContent = `Updated just now · ${Number(result.periodDays || 30)} day view. Cart abandonment counts carts with items and no later order after 30 minutes.`;
+        const metrics = [
+            ["qrMenuAnalyticsViews", summary.menuViews], ["qrMenuAnalyticsVisitors", summary.uniqueVisitors],
+            ["qrMenuAnalyticsCarts", summary.cartsStarted], ["qrMenuAnalyticsCheckouts", summary.checkoutStarts],
+            ["qrMenuAnalyticsOrders", summary.qrOrders], ["qrMenuAnalyticsAbandoned", summary.abandonedCarts],
+        ];
+        metrics.forEach(([id, value]) => setText(id, Number(value || 0).toLocaleString()));
+        setText("qrMenuAnalyticsConversion", `${Number(summary.conversionRate || 0).toFixed(1)}%`);
+
+        const steps = [
+            ["Menu views", summary.menuViews], ["Unique visitors", summary.uniqueVisitors],
+            ["Carts started", summary.cartsStarted], ["Checkout starts", summary.checkoutStarts],
+            ["QR orders", summary.qrOrders],
+        ].map(([label, value]) => [label, Math.max(0, Number(value) || 0)]);
+        const maxStep = Math.max(1, ...steps.map(([, value]) => value));
+        if (funnel) funnel.innerHTML = steps.map(([label, value]) => {
+            const width = value ? Math.max(3, Math.round(value / maxStep * 100)) : 0;
+            return `<div class="qr-analytics-funnel-row"><div><span>${esc(label)}</span><strong>${value.toLocaleString()}</strong></div><span class="qr-analytics-funnel-track"><i style="width:${width}%"></i></span></div>`;
+        }).join("");
+
+        const items = Array.isArray(result.popularItems) ? result.popularItems.slice(0, 8) : [];
+        const maxQty = Math.max(1, ...items.map(item => Number(item.quantity_sold) || 0));
+        if (popular) popular.innerHTML = items.length ? items.map(item => {
+            const quantity = Math.max(0, Number(item.quantity_sold) || 0);
+            const width = quantity ? Math.max(3, Math.round(quantity / maxQty * 100)) : 0;
+            return `<div class="qr-analytics-popular-row"><div><strong>${esc(item.item_name || "Item")}</strong><small>${esc(item.category || "Menu")} · ${quantity.toLocaleString()} sold · ${money(item.sales)}</small></div><span class="qr-analytics-popular-track"><i style="width:${width}%"></i></span></div>`;
+        }).join("") : '<p class="qr-analytics-empty">No QR orders found in the last 30 days.</p>';
+        if (status) status.textContent = `${manualRefresh ? "Refreshed" : "Updated"} just now · Cart abandonment counts carts with items and no later order after 30 minutes.`;
     } catch (error) {
-        if (body) body.innerHTML = `<tr><td colspan="4">Unable to load QR analytics: ${esc(error.message || "Please try again.")}</td></tr>`;
-        if (status) status.textContent = "QR menu analytics could not be loaded.";
+        if (status) status.textContent = error.message || "QR menu analytics could not be loaded.";
+        if (funnel) funnel.innerHTML = '<p class="qr-analytics-empty">Could not load guest activity.</p>';
+        if (popular) popular.innerHTML = '<p class="qr-analytics-empty">Could not load popular items.</p>';
+    } finally {
+        qrMenuAnalyticsDashboardPending = false;
+        if (refresh) refresh.disabled = false;
     }
 }
 
@@ -2064,7 +2120,7 @@ async function loadOrderActivityAuditReport() {
 // ORDER TYPE
 // ==========================================
 
-function setOrderType(type, preserveSaleChannel = false) {
+function setOrderType(type, preserveSaleChannel = false, repriceCart = true) {
     if (!preserveSaleChannel) {
         const preferences = getPOSChannelPreferences();
         const modulePrefs = preferences[currentBillingPOSModuleKey] || preferences.newOrder;
@@ -2085,7 +2141,7 @@ function setOrderType(type, preserveSaleChannel = false) {
         const tableInput = document.getElementById("tableNumber");
         if (tableInput) tableInput.value = "";
     }
-    repriceCartForCurrentChannel();
+    if (repriceCart) repriceCartForCurrentChannel();
     renderBillingSaleChannelOptions();
     if (type === "Dine-in") loadTables();
     updateBillingTableSelection();
@@ -2516,6 +2572,11 @@ function getBillingBreakdown() {
     const itemDiscounts = lines.map(line => getCartItemDiscountAmount(line.item));
     const itemDiscount = itemDiscounts.reduce((sum, amount) => sum + amount, 0);
     const remainingLines = lines.map((line, index) => ({ ...line, net: Math.max(0, line.net - itemDiscounts[index]) }));
+    if(billingDiscountOverridePercent && billingDiscountOverridePercent.ruleId===String(discountId)){
+        const overrideInput=document.getElementById("billingDiscountOverride");
+        const base=remainingLines.reduce((sum,line)=>sum+line.net,0);
+        if(overrideInput)overrideInput.value=(base*billingDiscountOverridePercent.percent/100).toFixed(2);
+    }
     const discountOverrideRaw = billingOverrideInputValue("discount");
     const hasManualDiscount = discountOverrideRaw !== "";
     const manualDiscountValue = hasManualDiscount && Number.isFinite(Number(discountOverrideRaw)) ? Math.max(0, Number(discountOverrideRaw)) : 0;
@@ -2530,7 +2591,7 @@ function getBillingBreakdown() {
         const rule=ruleId?getSelectedBillingAdjustment(ruleId):null;
         return ruleId>0&&rule?.reason_required===true;
     });
-    const orderDiscountRequiresReason = orderDiscount>0 && !hasManualDiscount && discountRule?.source!=="marketing" && discountRule?.reason_required===true;
+    const orderDiscountRequiresReason = orderDiscount>0 && discountRule?.source!=="marketing" && discountRule?.reason_required===true;
     const discountReasonRequired = Boolean((itemDiscount>0&&itemDiscountRequiresReason)||(orderDiscount>0&&orderDiscountRequiresReason));
     const marketingEligibility = !hasManualDiscount && discountRule?.source === "marketing"
         ? marketingDealCartEligibility(discountRule, remainingLines)
@@ -2644,6 +2705,8 @@ function updateBill() {
 
     }
 
+    setText("billingSummaryCount", String(cart.reduce((sum, item) => sum + Number(item.quantity || 0), 0)).padStart(2, "0"));
+    setText("billingSummaryTotal", money(total));
     updateBillingAdjustmentSummary();
 
 }
@@ -2694,6 +2757,7 @@ function previewCurrentBill() {
     });
 }
 function updateCart() {
+    renderTableViewItemEditorCart();
 
     const box =
         document.getElementById("cartItems");
@@ -2874,13 +2938,26 @@ function updateBillingChannelLabels() {
     const label = channel?.label || (orderType === "Dine-in" ? "Dine" : "Takeaway");
     const orderLabel = document.getElementById("orderType");
     if (orderLabel) orderLabel.textContent = label;
+    const saleBy = document.getElementById("billingSaleByName");
+    if (saleBy) saleBy.textContent = currentOpenOrderData?.order?.server_name || currentUser?.display_name || currentUser?.username || "—";
 }
+function getStoredOrderSaleChannelKey(order) {
+    const saved = String(order?.sales_channel_key || "").trim().toLowerCase();
+    if (getSaleChannel(saved)) return saved;
+    const type = String(order?.order_type || "").trim();
+    const key = type.toLowerCase().replace(/[\s-]+/g, "_");
+    return getSaleChannel(key)?.key || POS_CHANNELS.find(channel => channel.orderType === type)?.key || "";
+}
+
 function renderBillingSaleChannelOptions() {
     const select = document.getElementById("billingSaleChannel");
     if (!select) return;
     const preferences = getPOSChannelPreferences();
     const modulePrefs = preferences[currentBillingPOSModuleKey] || preferences.newOrder;
-    const channels = modulePrefs.channels.length ? modulePrefs.channels : (currentBillingPOSModuleKey === "tableView" ? POS_CHANNELS.filter(channel => channel.orderType === "Dine-in") : POS_CHANNELS).map(channel => channel.key);
+    const channels = modulePrefs.channels.length ? [...modulePrefs.channels] : (currentBillingPOSModuleKey === "tableView" ? POS_CHANNELS.filter(channel => channel.orderType === "Dine-in") : POS_CHANNELS).map(channel => channel.key);
+    // Existing orders keep their original channel even when it is not a Table View default.
+    const savedChannel = currentOpenOrderId ? getStoredOrderSaleChannelKey(currentOpenOrderData?.order) : "";
+    if (savedChannel && !channels.includes(savedChannel)) channels.push(savedChannel);
     if (!channels.includes(selectedPOSChannelKey)) {
         selectedPOSChannelKey = channels.includes(modulePrefs.defaultChannel)
             ? modulePrefs.defaultChannel
@@ -2943,6 +3020,7 @@ function clearNewOrderDraft() {
 }
 
 function resetBillingOverrideFields(){
+    billingDiscountOverridePercent=null;
     billingOverrideBaseline = { discount: null, charge: null };
     billingDiscountSelectionSnapshot = null;
     ["billingDiscountOverride","billingChargeOverride"].forEach(id=>{const input=document.getElementById(id);if(input)input.value="";});
@@ -2951,6 +3029,7 @@ function resetBillingOverrideFields(){
 }
 
 function setBillingOverrideFieldsFromOrder(order){
+    billingDiscountOverridePercent=null;
     const discountInput=document.getElementById("billingDiscountOverride");
     const chargeInput=document.getElementById("billingChargeOverride");
     const hasSavedDiscountRule=Boolean(order?.discount_adjustment_id||order?.marketing_deal_id);
@@ -2964,11 +3043,13 @@ function setBillingOverrideFieldsFromOrder(order){
 async function selectBillingSaleChannel(channelKey) {
     const preferences = getPOSChannelPreferences();
     const modulePrefs = preferences[currentBillingPOSModuleKey] || preferences.newOrder;
-    if (!modulePrefs.channels.includes(channelKey)) return;
+    const savedChannel = currentOpenOrderId ? getStoredOrderSaleChannelKey(currentOpenOrderData?.order) : "";
+    if (!modulePrefs.channels.includes(channelKey) && channelKey !== savedChannel) return;
     const channel = getSaleChannel(channelKey);
     if (!channel) return;
     selectedPOSChannelKey = channelKey;
-    if (channel.orderType !== orderType) setOrderType(channel.orderType, true);
+    const nextOrderType = channelKey === savedChannel ? currentOpenOrderData?.order?.order_type || channel.orderType : channel.orderType;
+    if (nextOrderType !== orderType) setOrderType(nextOrderType, true);
     renderBillingSaleChannelOptions();
     renderBillingAdjustmentSelectors();
     await loadMenu();
@@ -3137,7 +3218,7 @@ function renderItemOptionPickerLegacy(item){
     const selectedOptions=new Set([...body.querySelectorAll('input:checked')].map(input=>String(input.dataset.optionId)));
     const sets=itemOptionSets(item,variant),basePrice=resolveMenuPrice(item,variant),image=item.image_url||item.imageUrl||'';
     modal.dataset.basePrice=String(basePrice);modal.dataset.itemName=variant?`${item.name} — ${variant.name}`:item.name;
-    const variantsMarkup=variants.length>1?`<fieldset class="item-option-set item-variant-section"><legend><span class="item-customizer-set-title">Quantity <small class="required">REQUIRED</small></span><span class="item-option-chevron" aria-hidden="true">⌃</span></legend><div class="item-variant-options">${variants.map(entry=>`<label class="item-variant-choice ${String(entry.id)===String(variant?.id)?'is-selected':''}"><input type="radio" name="itemCustomizerVariant" value="${esc(entry.id)}" ${String(entry.id)===String(variant?.id)?'checked':''}><span><strong>${esc(entry.name)}</strong><small>${esc(entry.unit||item.unit||'ea')}</small></span><b>${money(resolveMenuPrice(item,entry))}</b></label>`).join('')}</div></fieldset>`:'';
+    const variantsMarkup=variants.length>1?`<fieldset class="item-option-set item-variant-section"><legend><span class="item-customizer-set-title">Size / variant <small class="required">REQUIRED</small></span><span class="item-option-chevron" aria-hidden="true">⌃</span></legend><div class="item-variant-options">${variants.map(entry=>`<label class="item-variant-choice ${String(entry.id)===String(variant?.id)?'is-selected':''}"><input type="radio" name="itemCustomizerVariant" value="${esc(entry.id)}" ${String(entry.id)===String(variant?.id)?'checked':''}><span><strong>${esc(entry.name)}</strong><small>${esc(entry.unit||item.unit||'ea')}</small></span><b>${money(resolveMenuPrice(item,entry))}</b></label>`).join('')}</div></fieldset>`:'';
     const optionMarkup=sets.length?sets.map(set=>{
         const min=Number(set.minSelections||0),max=Number(set.maxSelections||1);
         const guidance=min?`Required · choose ${min===max?min:`${min}–${max}`}`:`Optional · up to ${max} choice${max===1?'':'s'}`;
@@ -3237,14 +3318,14 @@ function confirmItemOptions(){
 
 async function openBillingCustomerPanel() {
     document.querySelector("#new-order .billing-shell")?.classList.add("customer-step");
-    document.querySelector(".billing-customer-open-btn")?.setAttribute("aria-expanded", "true");
-    if (!Array.isArray(currentCustomers) || currentCustomers.length === 0) await loadCustomers();
+    document.querySelectorAll(".billing-customer-open-btn").forEach(button => button.setAttribute("aria-expanded", "true"));
     document.getElementById("billingCustomerPhoneQuick")?.focus();
+    if (!Array.isArray(currentCustomers) || currentCustomers.length === 0) await loadCustomers();
 }
 
 function closeBillingCustomerPanel() {
     document.querySelector("#new-order .billing-shell")?.classList.remove("customer-step");
-    document.querySelector(".billing-customer-open-btn")?.setAttribute("aria-expanded", "false");
+    document.querySelectorAll(".billing-customer-open-btn").forEach(button => button.setAttribute("aria-expanded", "false"));
 }
 
 function setBillingCustomerLookupMode(mode, selectedButton) {
@@ -3548,6 +3629,36 @@ function billingCategoryDisplayName(value){
 function billingCategoryHue(value){
     let hash=0;for(const character of String(value||""))hash=(hash*31+character.charCodeAt(0))%360;return hash;
 }
+function renderBillingAccountTabs() {
+    const tabs = document.getElementById("billingAccountTabs");
+    const select = document.getElementById("billingMenuAccountSelect");
+    if (!tabs || !select) return;
+    tabs.innerHTML = "";
+    [...select.options].forEach(option => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = option.value === "all" ? "All accounts" : option.textContent;
+        button.className = option.value === selectedBillingMenuAccountId ? "active" : "";
+        button.setAttribute("aria-pressed", String(option.value === selectedBillingMenuAccountId));
+        button.onclick = () => selectBillingMenuAccount(option.value);
+        tabs.appendChild(button);
+    });
+}
+function toggleBillingOrderNotes() {
+    const panel = document.querySelector("#new-order .billing-cart-panel");
+    const input = document.getElementById("billingOrderNotes");
+    if (!panel || !input) return;
+    panel.classList.toggle("billing-notes-expanded");
+    if (panel.classList.contains("billing-notes-expanded")) input.focus();
+}
+function billingMenuFoodMark(item) {
+    const tags = (Array.isArray(item.tags) ? item.tags : []).map(tag => String(tag).toLowerCase().replace(/[\s_-]+/g, ""));
+    const nature = String(item.nature || "").toLowerCase().replace(/[\s_-]+/g, "");
+    const nonVeg = tags.some(tag => tag.includes("nonveg") || tag.includes("egg")) || nature.includes("nonveg");
+    const veg = !nonVeg && (tags.some(tag => tag === "veg" || tag === "vegetarian") || nature === "veg" || nature === "vegetarian");
+    return nonVeg || veg ? '<span class="billing-food-mark ' + (nonVeg ? 'non-veg' : 'veg') + '" aria-label="' + (nonVeg ? 'Non-vegetarian' : 'Vegetarian') + '"></span>' : "";
+}
+
 function renderBillingMenuAccountSelect(){
     appSettings.menuAccounts=normalizeMenuAccounts(appSettings.menuAccounts);
     const select=document.getElementById("billingMenuAccountSelect");
@@ -3555,6 +3666,7 @@ function renderBillingMenuAccountSelect(){
     if(!select)return;
     select.innerHTML='<option value="all">All accounts</option>'+appSettings.menuAccounts.map(account=>`<option value="${esc(account.id)}">${esc(account.name)}</option>`).join("");
     select.value=selectedBillingMenuAccountId;
+    renderBillingAccountTabs();
 }
 function selectBillingMenuAccount(accountId){
     selectedBillingMenuAccountId=String(accountId||"all");
@@ -3616,6 +3728,9 @@ async function loadMenu() {
         channelMenu.forEach(item => {
             const card = document.createElement("div");
             card.className = "food-card modern-food-card";
+            card.tabIndex = 0;
+            card.setAttribute("role", "button");
+            card.setAttribute("aria-label", String(item.name || "Menu item"));
             card.dataset.category = String(item.category || "Uncategorized").trim();
             const variants = getAvailableMenuVariants(item);
             const hasVariants = Array.isArray(item.variants) && item.variants.length > 0;
@@ -3626,6 +3741,7 @@ async function loadMenu() {
                 if (!variantsUnavailable) selectBillingMenuItem(item);
             };
 
+            card.onkeydown = event => { if (event.target === card && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); if (!variantsUnavailable) selectBillingMenuItem(item); } };
             const image = item.image_url || item.imageUrl || "";
             const startingPrice = variants.length
                 ? Math.min(...variants.map(variant => resolveMenuPrice(item, variant)))
@@ -3634,9 +3750,10 @@ async function loadMenu() {
                 <div class="food-card-image">
                     ${image
                         ? `<img src="${esc(image)}" alt="${esc(item.name)}" loading="lazy" decoding="async">`
-                        : `<div class="food-icon">${menuIcon(item.category)}</div>`}
+                        : `<div class="food-icon">${billingCutleryIcon()}</div>`}
                     ${hasVariants ? `<span class="variant-badge">${variantsUnavailable ? "Unavailable" : `${variants.length} size${variants.length > 1 ? "s" : ""}`}</span>` : ""}
                 </div>
+                ${billingMenuFoodMark(item)}
                 <div class="food-card-content">
                     <h3>${esc(item.name)}</h3>
                     <p class="food-meta">${esc(item.category || "Uncategorized")} · ${esc(item.unit || "ea")}</p>
@@ -4312,13 +4429,9 @@ async function payOpenOrder(orderId) {
         }));
         orderType = order.order_type || "Dine-in";
         currentBillingPOSModuleKey = order.table_number ? "tableView" : "newOrder";
-        setOrderType(orderType, true);
-        if (getSaleChannel(order.sales_channel_key)?.orderType === orderType) {
-            selectedPOSChannelKey=order.sales_channel_key;
-            renderBillingSaleChannelOptions();
-            renderBillingAdjustmentSelectors();
-            await loadMenu();
-        }
+        selectedPOSChannelKey = getStoredOrderSaleChannelKey(order);
+        setOrderType(orderType, true, false);
+        if (selectedPOSChannelKey) await loadMenu();
         const tableSelect = document.getElementById("tableNumber");
         if (tableSelect) tableSelect.value = order.table_number || tableSelect.value;
         setBillingPaxForTable(order.table_number, order.pax || 1);
@@ -4844,6 +4957,60 @@ window.printThermalBill = async function(options = {}) {
 // ORDERS
 // ==========================================
 
+function focusOrdersBarcodeSearch() {
+    const search = document.getElementById("ordersSearch");
+    if (!search) return;
+    search.focus();
+    search.select();
+}
+
+function refreshMyOrders() {
+    window.__ordersForceFullRefresh = true;
+    return updateOrdersTable(true, true);
+}
+
+function isAdvanceOrder(order) {
+    return order?.is_advance_order === true || Number(order?.is_advance_order) === 1
+        || Boolean(order?.scheduled_for || order?.scheduled_at || order?.advance_order_date);
+}
+
+function renderInStoreOrderCard(order, selected, dueOrder) {
+    const id = Number(order.id);
+    const channel = String(order.sales_channel_name || order.sale_channel || order.order_type || "In-Store");
+    const qr = isQrTrackedOrder(order);
+    const takeaway = String(order.order_type || "").toLowerCase() === "takeaway";
+    const badgeIcon = qr
+        ? '<path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h-3zM18 18h3v3h-3z"/>'
+        : takeaway ? '<path d="M5 8h14l1 13H4L5 8zM9 9V6a3 3 0 0 1 6 0v3"/>'
+        : '<path d="M4 12h16M6 12a6 6 0 0 0 12 0M9 18l-2 3m8-3 2 3M9 8V5m6 3V5"/>';
+    let preview = order.item_preview || order.items || [];
+    if (typeof preview === "string") {
+        try { preview = JSON.parse(preview); } catch (_) { preview = []; }
+    }
+    if (!Array.isArray(preview)) preview = [];
+    const itemText = preview.slice(0, 3).map(item => {
+        const name = item.name || item.item_name;
+        return name ? `${Number(item.quantity || 1)} x ${name}` : "";
+    }).filter(Boolean).join(" · ") + (preview.length > 3 ? " · …" : "");
+    const number = String(order.order_number || id);
+    const date = order.created_at && getPOSDateKey(order.created_at) !== getPOSDateKey()
+        ? formatPOSDateTime(order.created_at) : formatPOSTime(order.created_at);
+    const badgeClass = qr ? "qr" : takeaway ? "takeaway" : "dine-in";
+    const status = String(order.status || "Open");
+    return `<article class="order-list-card ${selected ? "selected" : ""}" data-order-id="${id}" role="listitem">
+        <button type="button" class="order-list-card-open" onclick="viewOrder(${id})" aria-label="Open order ${esc(number)}" aria-pressed="${selected}">
+            <span class="orders-card-identity">
+                <span class="orders-card-badge ${badgeClass}" aria-hidden="true"><svg viewBox="0 0 24 24">${badgeIcon}</svg></span>
+                <span class="orders-card-labels"><strong>${number.startsWith("#") ? esc(number) : "#" + esc(number)}</strong>
+                <small>Sale Channel (${esc(channel)})${date ? ` · ${esc(date)}` : ""}</small></span>
+            </span>
+            <span class="orders-card-preview">${itemText ? esc(itemText) : ""}</span>
+            ${dueOrder ? `<span class="orders-card-due">${money(getOrderAmountDue(order))}</span>` : ""}
+        </button>
+        ${qr && !["completed", "cancelled"].includes(status.toLowerCase()) ? renderQrOrderListAction(order) : ""}
+    </article>`;
+}
+
 function getOrderAmountDue(order) {
     const reportedDue = Number(order?.amount_due);
     if (Number.isFinite(reportedDue)) return Math.max(0, reportedDue);
@@ -4926,11 +5093,17 @@ async function updateOrdersTable(refresh = true, refreshSelectedDetails = true) 
         const closedOrders = allOrders.filter(order => group(order) === "closed" && !hasAmountDue(order));
         const amountDueOrders = allOrders.filter(hasAmountDue);
         const cancelledOrders = allOrders.filter(order => group(order) === "cancelled");
+        const advanceOrders = allOrders.filter(isAdvanceOrder);
         const statusFilter = document.getElementById("ordersStatusFilter")?.value || "";
         const activeTab = window.currentOrdersTab || "open";
-        document.querySelectorAll(".orders-tab-btn").forEach(btn => btn.classList.toggle("active", btn.dataset.tab === (statusFilter || activeTab)));
+        document.querySelectorAll(".orders-tab-btn").forEach(btn => {
+            const active = btn.dataset.tab === (statusFilter || activeTab);
+            btn.classList.toggle("active", active);
+            btn.setAttribute("aria-selected", String(active));
+        });
         const selectedGroup = statusFilter || activeTab;
         const baseOrders = allOrders.filter(order => {
+            if (selectedGroup === "advance") return isAdvanceOrder(order);
             if (selectedGroup === "amount_due") return hasAmountDue(order);
             if (selectedGroup === "closed") return group(order) === "closed" && !hasAmountDue(order);
             return group(order) === selectedGroup;
@@ -4959,21 +5132,10 @@ async function updateOrdersTable(refresh = true, refreshSelectedDetails = true) 
         if (count) count.textContent = `${visibleOrders.length} ${visibleOrders.length === 1 ? "order" : "orders"}`;
         list.innerHTML = visibleOrders.map(order => {
             const selected = Number(window.selectedOrderId) === Number(order.id);
-            const status = String(order.status || "Open");
-            const statusClass = group(order);
-            const dueOrder = hasAmountDue(order);
-            const orderDate = order.created_at ? formatPOSDateTime(order.created_at) : "";
-            const tableMeta = [order.sale_channel || order.order_type, order.table_number ? `Table ${esc(order.table_number)}${Number(order.pax) > 0 ? ` · ${Number(order.pax)} PAX` : ""}` : ""].filter(Boolean).map(esc).join(" · ") || "-";
-            const orderId = Number(order.id);
-            const cardClass = `order-list-card ${selected ? "selected" : ""}`;
-            const heading = `<span class="order-list-card-top"><strong>${esc(order.order_number || `#${order.id}`)}</strong><span class="order-status-pill ${dueOrder ? "due" : statusClass}">${dueOrder ? "Amount Due" : esc(status)}</span></span>`;
-            const normalizedStatus = status.trim().toLowerCase();
-            if (isQrTrackedOrder(order) && !["completed", "cancelled"].includes(normalizedStatus)) {
-                const customerMeta = order.customer_name || (statusClass === "open" ? "Unpaid" : "");
-                return `<article class="${cardClass} qr-order-list-card" data-order-id="${orderId}" role="listitem" tabindex="0" onclick="viewOrder(${orderId})" onkeydown="if(event.target===this&&(event.key==='Enter'||event.key===' ')){event.preventDefault();viewOrder(${orderId})}"><button type="button" class="order-list-card-open" onclick="event.stopPropagation();viewOrder(${orderId})" aria-label="Open ${esc(order.order_number || `order ${orderId}`)}">${heading}</button><div class="qr-order-list-meta"><span>${tableMeta}</span>${customerMeta ? `<span>${esc(customerMeta)}</span>` : ""}</div>${renderQrOrderListAction(order)}</article>`;
-            }
-            return `<article class="${cardClass}" data-order-id="${orderId}" role="listitem"><button type="button" class="order-list-card-open" onclick="viewOrder(${orderId})" aria-label="Open ${esc(order.order_number || `order ${orderId}`)}">${heading}<span class="order-list-card-meta"><span>${tableMeta}</span><span>${esc(orderDate)}</span></span><span class="order-list-card-bottom"><span>${dueOrder ? "Outstanding balance" : esc(order.customer_name || order.payment_method || (statusClass === "open" ? "Unpaid" : ""))}</span><strong>${money(dueOrder ? getOrderAmountDue(order) : order.total)}</strong></span></button></article>`;
-        }).join("") || `<div class="orders-empty-state"><span>⌕</span><strong>No matching orders</strong><small>Try changing the search or filters.</small></div>`;
+            return renderInStoreOrderCard(order, selected, hasAmountDue(order));
+        }).join("") || (selectedGroup === "advance"
+            ? '<div class="orders-empty-state"><strong>No advance orders available</strong><small>Scheduled orders will appear here when supported by the POS.</small></div>'
+            : '<div class="orders-empty-state"><strong>No matching orders</strong><small>Try changing the search or filters.</small></div>');
 
         const openCount = document.getElementById("openOrdersCount");
         const closedCount = document.getElementById("closedOrdersCount");
@@ -4983,13 +5145,16 @@ async function updateOrdersTable(refresh = true, refreshSelectedDetails = true) 
         if (closedCount) closedCount.textContent = closedOrders.length;
         if (cancelledCount) cancelledCount.textContent = cancelledOrders.length;
         if (amountDueCount) amountDueCount.textContent = amountDueOrders.length;
+        const advanceCount = document.getElementById("advanceOrdersCount");
+        if (advanceCount) advanceCount.textContent = advanceOrders.length;
 
         const selectedVisible = visibleOrders.find(order => Number(order.id) === Number(window.selectedOrderId));
-        if (visibleOrders.length && (!selectedVisible || (refresh && refreshSelectedDetails && orderListChanged))) {
-            await viewOrder(selectedVisible?.id || visibleOrders[0].id);
+        if (selectedVisible && refresh && refreshSelectedDetails && orderListChanged) {
+            await viewOrder(selectedVisible.id);
             lastOrderDetailsRefreshAt = Date.now();
+        } else if (window.selectedOrderId && !selectedVisible) {
+            closeOrderDetails();
         }
-        else if (!visibleOrders.length) closeOrderDetails();
     } catch (error) {
         console.error("Orders failed:", error);
     }
@@ -5085,10 +5250,14 @@ function downloadOrdersCSV() {
 }
 
 window.switchOrdersTab = function(tab) {
-    window.currentOrdersTab = ["closed","cancelled","amount_due"].includes(tab) ? tab : "open";
+    window.currentOrdersTab = ["closed","cancelled","amount_due","advance"].includes(tab) ? tab : "open";
     const statusFilter = document.getElementById("ordersStatusFilter");
     if (statusFilter) statusFilter.value = "";
-    document.querySelectorAll(".orders-tab-btn").forEach(btn => btn.classList.toggle("active", btn.dataset.tab === window.currentOrdersTab));
+    document.querySelectorAll(".orders-tab-btn").forEach(btn => {
+        const active = btn.dataset.tab === window.currentOrdersTab;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", String(active));
+    });
     updateOrdersTable(false);
 };
 
@@ -5145,9 +5314,202 @@ function toggleOrderDetailsMenu(event) {
 }
 function focusOrderInfo() {
     closeOrderDetailsMenu();
-    const content = document.getElementById("orderDetailsContent");
-    if (content) content.scrollTo({ top: 0, behavior: "smooth" });
+    if (window.__myOrdersDetailMode === "kot") {
+        window.__myOrdersKotRequestToken = (window.__myOrdersKotRequestToken || 0) + 1;
+        setMyOrdersDetailMode("info");
+    }
+    const breakdown = document.getElementById("ordersBillBreakdown");
+    const button = document.getElementById("ordersInfoToggle");
+    if (!breakdown) return;
+    breakdown.hidden = !breakdown.hidden;
+    if (button) button.setAttribute("aria-expanded", String(!breakdown.hidden));
+    if (!breakdown.hidden) breakdown.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
+
+async function openMyOrdersDiscount(orderId) {
+    await editOpenOrder(orderId);
+    if (Number(currentOpenOrderId) === Number(orderId) && document.getElementById("new-order")?.classList.contains("active-page")) openBillingAdjustmentsDialog();
+}
+function setMyOrdersDetailMode(mode, orderId = window.selectedOrderId) {
+    const kot = mode === "kot";
+    window.__myOrdersDetailMode = kot ? "kot" : "info";
+    window.__myOrdersKotOrderId = kot ? Number(orderId) : null;
+    const content = document.getElementById("orderDetailsContent");
+    const inline = document.getElementById("ordersInlineKot");
+    const workflow = document.getElementById("qrOrderWorkflow");
+    const toggle = document.getElementById("ordersViewToggle");
+    const label = document.getElementById("ordersViewToggleLabel");
+    const info = document.getElementById("ordersInfoToggle");
+    if (content) content.hidden = kot;
+    if (inline) inline.hidden = !kot;
+    if (workflow && kot) workflow.hidden = true;
+    if (!kot && orderId && Number(currentOrderForDetails?.order?.id) === Number(orderId)) renderQrOrderWorkflow(currentOrderForDetails.order);
+    if (label) label.textContent = kot ? "Order View" : "KOT View";
+    if (toggle) { toggle.setAttribute("aria-label", kot ? "Order view" : "KOT view"); toggle.title = kot ? "Order view" : "KOT view"; toggle.classList.toggle("active", kot); }
+    if (info) info.classList.toggle("active", !kot);
+}
+
+function toggleMyOrdersKOTView() {
+    if (window.__myOrdersDetailMode === "kot") {
+        window.__myOrdersKotRequestToken = (window.__myOrdersKotRequestToken || 0) + 1;
+        setMyOrdersDetailMode("info");
+    } else showMyOrdersKOTView(window.selectedOrderId);
+}
+
+function buildInlineKOTCards(tickets,order,id,context){
+const groups = new Map();
+tickets.forEach(ticket => {
+    const number = Number(ticket.ticket_number || 1);
+    const group = ticket.kot_group_id ? String(ticket.kot_group_id) : "unassigned";
+    const key = `${number}:${group}`;
+    if (!groups.has(key)) groups.set(key, { number, group, tickets: [] });
+    groups.get(key).tickets.push(ticket);
+});
+const list = [...groups.values()];
+if(context==="table")window.__tableViewKotGroups=list; else window.__myOrdersKotGroups=list;
+const canPrint = appSettings.kotEnabled !== false && hasPermission("kitchen", "print");
+const canCancel = !["completed", "cancelled"].includes(String(order.status || "").toLowerCase()) &&
+    (hasPermission("orders", "edit_open") || hasPermission("orders", "edit"));
+return list.map((group, index) => {
+    const first = group.tickets[0];
+    const groupArg = group.group === "unassigned" ? "'unassigned'" : String(Number(group.group));
+    const time = first.created_at ? formatPOSTime(first.created_at) : "";
+    const items = group.tickets.map(ticket => {
+        const options = formatItemOptionNames(ticket.options);
+        const quantity = Number(ticket.quantity || 0);
+        return `<div class="orders-inline-kot-item"><span class="orders-item-marker" aria-hidden="true"></span><div><strong>${quantity} x ${esc(ticket.item_name || "Item")}</strong>${options ? `<small>Add-ons: ${esc(options)}</small>` : ""}</div></div>`;
+    }).join("");
+    const canCancelGroup = canCancel && group.tickets.some(ticket => Number(ticket.order_item_id) > 0 && Number(ticket.quantity) > 0);
+    return `<article class="orders-inline-kot-card">
+        <div class="orders-inline-kot-main">
+            <header><strong>${esc(order.order_number || `#${id}`)}-${group.number}</strong><small>${esc(time)}${first.created_at ? ` · ${esc(getPOSDateKey(first.created_at))}` : ""}</small><span>kot</span></header>
+            <div class="orders-inline-kot-items">${items}</div>
+        </div>
+        <div class="orders-inline-kot-actions">
+            <button type="button" onclick="reprintKOTGroup(${id},${groupArg},${group.number})"${canPrint ? "" : " disabled"}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 8V3h10v5M7 17H5a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-2M7 14h10v7H7z"/></svg><small>Print</small></button>
+            <button type="button" onclick="prepareMyOrdersKotCancellation(${id},${index},'${context}')"${canCancelGroup ? "" : " disabled"}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h12l3 3v7M5 3v18h8M8 3v6h8V3M8 17h4m4-2 5 5m0-5-5 5"/></svg><small>Cancel</small></button>
+        </div>
+    </article>`;
+}).join("");
+}
+
+function setTableViewKOTMode(orderId,enabled){
+    const info=document.getElementById("tableViewOrderInfoContent");
+    const body=document.getElementById("tableViewInlineKot");
+    const button=document.getElementById("tableViewKotToggle");
+    const workflow=document.getElementById("tableViewQrOrderWorkflow");
+    if(info)info.hidden=enabled;
+    if(body)body.hidden=!enabled;
+    if(workflow&&enabled)workflow.hidden=true;
+    if(!enabled&&currentOrderForDetails?.order)renderQrOrderWorkflow(currentOrderForDetails.order,"tableViewQrOrderWorkflow",true);
+    if(button){
+        button.setAttribute("aria-pressed",String(enabled));
+        button.querySelector("small").textContent=enabled?"Order View":"KOT View";
+    }
+    window.__tableViewKotOrderId=enabled?Number(orderId):null;
+}
+
+function toggleTableViewKOTView(orderId){
+    if(Number(window.__tableViewKotOrderId)===Number(orderId)){
+        window.__tableViewKotRequestToken=(window.__tableViewKotRequestToken||0)+1;
+        setTableViewKOTMode(orderId,false);
+    }else showTableViewKOTView(orderId);
+}
+
+async function showTableViewKOTView(orderId){
+    const id=Number(orderId),body=document.getElementById("tableViewInlineKot");
+    if(!id||!body)return;
+    const token=(window.__tableViewKotRequestToken||0)+1;
+    window.__tableViewKotRequestToken=token;
+    setTableViewKOTMode(id,true);
+    const order=currentOrderForDetails?.order||{};
+    body.innerHTML='<p class="orders-inline-kot-message">Loading kitchen tickets…</p>';
+    try{
+        let tickets=await api("/kot?orderId="+encodeURIComponent(id));
+        const status=String(order.status||"").toLowerCase();
+        const pendingQr=isQrTrackedOrder(order)&&status==="pending";
+        if(!tickets?.length&&appSettings.kotEnabled!==false&&status!=="cancelled"&&!pendingQr&&hasPermission("kitchen","print")){
+            await api("/orders/"+id+"/kot",{method:"POST"});
+            tickets=await api("/kot?orderId="+encodeURIComponent(id));
+        }
+        if(window.__tableViewKotRequestToken!==token||Number(window.__tableViewKotOrderId)!==id)return;
+        if(!Array.isArray(tickets)||!tickets.length){
+            window.__tableViewKotGroups=[];
+            body.innerHTML='<p class="orders-inline-kot-message">'+(pendingQr?"Waiting for QR order acceptance.":"No kitchen tickets for this order.")+'</p>';
+            return;
+        }
+        body.innerHTML=buildInlineKOTCards(tickets,order,id,"table");
+    }catch(error){
+        if(window.__tableViewKotRequestToken===token&&Number(window.__tableViewKotOrderId)===id)
+            body.innerHTML='<p class="orders-inline-kot-message">Could not load KOT tickets. '+esc(error.message||"Try again.")+'</p>';
+    }
+}
+
+async function showMyOrdersKOTView(orderId) {
+    const id = Number(orderId);
+    const body = document.getElementById("ordersInlineKot");
+    if (!id || !body) return;
+    const token = (window.__myOrdersKotRequestToken || 0) + 1;
+    window.__myOrdersKotRequestToken = token;
+    setMyOrdersDetailMode("kot", id);
+    const order = currentOrderForDetails?.order || (currentOrders || []).find(entry => Number(entry.id) === id) || {};
+    if (!body.querySelector(".orders-inline-kot-card")) body.innerHTML = '<p class="orders-inline-kot-message">Loading kitchen tickets…</p>';
+    try {
+        let tickets = await api(`/kot?orderId=${encodeURIComponent(id)}`);
+        const cancelled = String(order.status || "").toLowerCase() === "cancelled";
+        const pendingQr = isQrTrackedOrder(order) && String(order.status || "").toLowerCase() === "pending";
+        if (!tickets?.length && appSettings.kotEnabled !== false && !cancelled && !pendingQr && hasPermission("kitchen", "print")) {
+            await api(`/orders/${id}/kot`, { method: "POST" });
+            tickets = await api(`/kot?orderId=${encodeURIComponent(id)}`);
+        }
+        if (window.__myOrdersKotRequestToken !== token || Number(window.selectedOrderId) !== id || window.__myOrdersDetailMode !== "kot") return;
+        if (!Array.isArray(tickets) || !tickets.length) {
+            body.innerHTML = `<p class="orders-inline-kot-message">${pendingQr ? "Waiting for QR order acceptance." : "No kitchen tickets for this order."}</p>`;
+            window.__myOrdersKotGroups = [];
+            return;
+        }
+        body.innerHTML=buildInlineKOTCards(tickets,order,id,"orders");
+    } catch (error) {
+        if (window.__myOrdersKotRequestToken === token && window.__myOrdersDetailMode === "kot")
+            body.innerHTML = `<p class="orders-inline-kot-message">Couldn’t load KOT tickets. ${esc(error.message || "Try again.")}</p>`;
+    }
+}
+
+async function prepareMyOrdersKotCancellation(orderId, groupIndex, source="orders") {
+    const group = (source==="table"?window.__tableViewKotGroups:window.__myOrdersKotGroups)?.[groupIndex];
+    const selected=source==="table"?window.__tableViewKotOrderId:window.selectedOrderId;
+    if (!group || Number(selected) !== Number(orderId)) return;
+    const quantities = new Map();
+    group.tickets.forEach(ticket => {
+        const itemId = Number(ticket.order_item_id), quantity = Math.max(0, Number(ticket.quantity) || 0);
+        if (itemId && quantity) quantities.set(itemId, (quantities.get(itemId) || 0) + quantity);
+    });
+    if (!quantities.size) return;
+    const order = currentOrderForDetails;
+    const originalItems = Array.isArray(order?.items) ? order.items : [];
+    const remaining = originalItems.reduce((sum, item) => sum + Math.max(0, Number(item.quantity) || 0), 0) -
+        [...quantities.entries()].reduce((sum, [id, quantity]) => sum + Math.min(quantity, Number(originalItems.find(item => Number(item.id) === id)?.quantity || 0)), 0);
+    if (remaining <= 0) return showProfileToast("To cancel every item, use Cancel order from More Info.");
+    if (!confirm("Review cancellation of this kitchen ticket’s items? You’ll choose a reason before saving.")) return;
+    if (!await editOpenOrder(orderId)) return;
+    for (const [itemId, requested] of quantities) {
+        const item = cart.find(entry => Number(entry.orderItemId) === itemId);
+        if (!item) continue;
+        const quantity = Math.min(requested, Number(item.quantity) || 0);
+        if (!quantity) continue;
+        const reasonPromise = requestItemCancellationReason(item);
+        const description = document.getElementById("cancelItemDialogDescription");
+        if (description) description.textContent = `Remove ${quantity} × ${item.name} from this order? Choose a cancellation reason. `;
+        const reason = await reasonPromise;
+        if (!reason) break;
+        cartItemCancellationReasons.push({ ...makeItemCancellationReasonEntry(item, reason), quantity });
+        item.quantity -= quantity;
+        if (item.quantity <= 0) cart = cart.filter(entry => entry !== item);
+    }
+    updateCart();
+    showProfileToast("Review the order and save to apply the cancellation.");
+}
+
 
 function isQrTrackedOrder(order) {
     return Boolean(order?.is_qr_order || order?.public_tracking_token) || /^QR-/i.test(String(order?.order_number || ""));
@@ -5199,10 +5561,10 @@ function renderQrOrderWorkflow(order, panelId = "qrOrderWorkflow", tableView = f
     let note = "";
     let actionButton = "";
     if (status === "pending") {
-        actionButton = `<button type="button" class="big-btn" onclick="updateQrOrderWorkflow(${Number(order.id)},'Preparing'${tableView ? ",true" : ""})"${canAdvance ? "" : ' disabled title="Kitchen edit access is required to accept this order."'}>Accept order</button>`;
+        actionButton = `<button type="button" class="big-btn qr-workflow-action-accept" onclick="updateQrOrderWorkflow(${Number(order.id)},'Preparing'${tableView ? ",true" : ""})"${canAdvance ? "" : ' disabled title="Kitchen edit access is required to accept this order."'}>Accept order</button>`;
         note = "New QR order · use Accept on its order card to send the ticket to the kitchen.";
     } else if (status === "preparing") {
-        actionButton = `<button type="button" class="big-btn" onclick="updateQrOrderWorkflow(${Number(order.id)},'Ready'${tableView ? ",true" : ""})"${canAdvance ? "" : ' disabled title="Kitchen edit access is required to mark this order ready."'}>Mark ready</button>`;
+        actionButton = `<button type="button" class="big-btn qr-workflow-action-ready" onclick="updateQrOrderWorkflow(${Number(order.id)},'Ready'${tableView ? ",true" : ""})"${canAdvance ? "" : ' disabled title="Kitchen edit access is required to mark this order ready."'}>Mark ready</button>`;
         note = "Accepted · kitchen is preparing this order. Mark it ready from its order card.";
     } else if (status === "ready") {
         note = "Ready · complete checkout from its order card to close this QR order.";
@@ -5303,131 +5665,42 @@ async function viewOrder(orderId) {
         }
 
 
+        const itemCount = items.reduce((sum, item) => sum + Math.max(1, Number(item.quantity || 1)), 0);
         box.innerHTML = `
-
-            <div class="order-detail-summary">
-                <div><span>Sale channel</span><strong>${esc(order.sale_channel || order.order_type || "-")}</strong></div>
-                <div><span>Table</span><strong>${esc(order.table_number || "-")}${order.table_number && Number(order.pax) > 0 ? ` · ${Number(order.pax)} PAX` : ""}</strong></div>
-                <div><span>Status</span><strong>${esc(order.status || "-")}</strong></div>
-                <div><span>Payment mode</span><strong>${esc(order.payment_method || "Unpaid")}</strong></div>
-                ${order.non_chargeable_reason ? `<div><span>Non-chargeable reason</span><strong>${esc(order.non_chargeable_reason)}</strong></div>` : ""}
+            <div class="orders-selected-bill-heading">
+                <div><strong>${itemCount} ${itemCount === 1 ? "Item" : "Items"}</strong><small>Sale By: ${esc(order.server_name || order.created_by_name || "—")}</small></div>
+                <button id="orderDetailsEditButton" type="button" class="orders-selected-edit" hidden>Edit Items</button>
             </div>
-
-            ${order.customer_name || order.customer_phone || order.customer_gstin || order.customer_address ? `<div class="order-customer-info"><strong>Customer</strong><span>${esc(order.customer_name || "")}${order.customer_phone ? ` · ${esc(order.customer_phone)}` : ""}${order.customer_email ? ` · ${esc(order.customer_email)}` : ""}</span>${order.customer_gstin ? `<small>GSTIN: ${esc(order.customer_gstin)}</small>` : ""}${order.customer_address ? `<small>${esc(order.customer_address)}${order.customer_city ? `, ${esc(order.customer_city)}` : ""}${order.customer_state ? `, ${esc(order.customer_state)}` : ""}</small>` : ""}</div>` : ""}
-
-
-            <div class="table-container">
-
-                <table>
-
-                    <thead>
-
-                        <tr>
-
-                            <th>Item</th>
-                            <th>Qty</th>
-                            <th>Price</th>
-                            <th>Total</th>
-
-                        </tr>
-
-                    </thead>
-
-
-                    <tbody>
-
-                        ${
-                            items
-                                .map(function(item) {
-
-                                    return `
-
-                                        <tr>
-
-                                            <td>
-                                                ${esc(
-                                                    item.item_name
-                                                )}${formatItemOptionNames(item.options)?`<br><small>${esc(formatItemOptionNames(item.options))}</small>`:""}
-                                            </td>
-
-                                            <td>
-                                                ${item.quantity}
-                                            </td>
-
-                                            <td>
-                                                ${money(
-                                                    item.price
-                                                )}
-                                            </td>
-
-                                            <td>
-                                                ${money(
-                                                    item.line_total
-                                                )}
-                                            </td>
-
-                                        </tr>
-
-                                    `;
-
-                                })
-                                .join("")
-                        }
-
-                    </tbody>
-
-                </table>
-
-            </div>
-
-
-        <div class="bill">
-
-                <div>
-
-                    <span>Subtotal</span>
-
-                    <span>
-                        ${money(order.subtotal)}
-                    </span>
-
+            <div class="orders-selected-scroll">
+                <div class="orders-selected-items">
+                    ${items.length ? items.map(item => `
+                        <div class="orders-selected-item">
+                            <span class="orders-item-marker" aria-hidden="true"></span>
+                            <span class="orders-selected-item-name">${esc(item.item_name || "Item")}${formatItemOptionNames(item.options) ? `<small>${esc(formatItemOptionNames(item.options))}</small>` : ""}</span>
+                            <small>QTY: <b>${String(Math.max(1, Number(item.quantity || 1))).padStart(2, "0")}</b></small>
+                            <strong>${money(item.line_total)}</strong>
+                        </div>`).join("") : '<p class="orders-selected-no-items">No items recorded.</p>'}
                 </div>
-
-
-                <div>
-
-                    <span>GST</span>
-
-                    <span>
-                        ${money(order.gst)}
-                    </span>
-
+                <div id="ordersBillBreakdown" class="orders-bill-breakdown" hidden>
+                    <strong>Order details</strong>
+                    <dl>
+                        <div><dt>Sale channel</dt><dd>${esc(order.sale_channel || order.order_type || "—")}</dd></div>
+                        <div><dt>Table</dt><dd>${esc(order.table_number || "—")}${order.table_number && Number(order.pax) > 0 ? ` · ${Number(order.pax)} PAX` : ""}</dd></div>
+                        <div><dt>Status</dt><dd>${esc(order.status || "—")}</dd></div>
+                        <div><dt>Payment mode</dt><dd>${esc(order.payment_method || "Unpaid")}</dd></div>
+                        ${order.non_chargeable_reason ? `<div><dt>Non-chargeable reason</dt><dd>${esc(order.non_chargeable_reason)}</dd></div>` : ""}
+                        ${order.customer_name || order.customer_phone || order.customer_email || order.customer_gstin || order.customer_address ? `<div><dt>Customer</dt><dd>${esc([order.customer_name, order.customer_phone, order.customer_email, order.customer_gstin, order.customer_address, order.customer_city, order.customer_state].filter(Boolean).join(" · "))}</dd></div>` : ""}
+                        <div><dt>Subtotal</dt><dd>${money(order.subtotal)}</dd></div>
+                        <div><dt>GST</dt><dd>${money(order.gst)}</dd></div>
+                        ${Number(order.discount || 0) > 0 ? `<div><dt>Discount${discountAdjustmentName ? ` · ${esc(discountAdjustmentName)}` : ""}</dt><dd>−${money(order.discount)}</dd></div>` : ""}
+                        ${Number(order.service_charge || 0) > 0 ? `<div><dt>Charges${chargeAdjustmentName ? ` · ${esc(chargeAdjustmentName)}` : ""}</dt><dd>${money(order.service_charge)}</dd></div>` : ""}
+                        <div><dt>Total</dt><dd>${money(order.total)}</dd></div>
+                        ${paymentAllocations.map(payment => `<div><dt>${esc(payment.method || "Payment")}</dt><dd>${money(payment.amount || 0)}</dd></div>`).join("")}
+                        <div><dt>Amount collected</dt><dd>${money(amountCollected)}</dd></div>
+                        <div><dt>Amount due</dt><dd>${money(amountDue)}</dd></div>
+                    </dl>
                 </div>
-
-                ${Number(order.discount||0)>0?`<div><span>${discountAdjustmentName?`Discount · ${esc(discountAdjustmentName)}`:'Discount'}</span><span>−${money(order.discount)}</span></div>`:''}
-                ${Number(order.service_charge||0)>0?`<div><span>${chargeAdjustmentName?`Charge · ${esc(chargeAdjustmentName)}`:'Charges'}</span><span>${money(order.service_charge)}</span></div>`:''}
-
-
-                <div class="total">
-
-                    <strong>Total</strong>
-
-                    <strong>
-                        ${money(order.total)}
-                    </strong>
-
-                </div>
-
-                <div class="order-details-payment-summary">
-                    <strong>Payment details</strong>
-                    ${paymentAllocations.length ? paymentAllocations.map(payment => `<div><span>${esc(payment.method || "Payment")}</span><strong>${money(payment.amount || 0)}</strong></div>`).join("") : `<div><span>${esc(order.payment_method || "Payment")}</span><strong>${amountCollected > 0 ? money(amountCollected) : "—"}</strong></div>`}
-                    <div><span>Amount Collected</span><strong>${money(amountCollected)}</strong></div>
-                    <div class="due"><span>Amount Due</span><strong>${money(amountDue)}</strong></div>
-                </div>
-
-            </div>
-
-        `;
+            </div>`;
 
 
         const empty = document.getElementById("orderDetailsEmpty");
@@ -5485,9 +5758,23 @@ async function viewOrder(orderId) {
                 : isQrOrder && status !== "ready"
                     ? "Accept this QR order and mark it ready before checkout."
                     : "Checkout";
-            actions.innerHTML = `<button type="button" class="order-detail-print-btn" onclick="printCurrentOrder()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 8V3h10v5M7 17H5a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-2M7 14h10v7H7z"/></svg>Print bill</button>${!closed && !cancelled ? `<button type="button" class="order-detail-checkout-btn" onclick="${isQrOrder ? `checkoutQrOrder(${orderIdValue})` : `payOpenOrder(${orderIdValue})`}"${canCheckout ? "" : ` disabled title="${esc(checkoutTitle)}"`}>Checkout <span aria-hidden="true">→</span></button>` : ""}`;
-            actions.insertAdjacentHTML("afterbegin", `<button type="button" class="order-detail-preview-btn" onclick="viewOrderBill(${orderIdValue})">Bill Preview</button>`);
+            const billTotal = document.getElementById("ordersSelectedBillTotal");
+            if (billTotal) {
+                billTotal.innerHTML = `<button type="button" class="orders-bill-preview-btn" onclick="viewOrderBill(${orderIdValue})" title="Open bill preview">Bill</button><div><small>Bill summary</small><strong>Bill Amount</strong></div><strong>${money(order.total)}</strong>`;
+                billTotal.hidden = false;
+            }
+            actions.innerHTML = `
+                <button type="button" class="order-detail-print-btn" onclick="printCurrentOrder()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 8V3h10v5M7 17H5a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-2M7 14h10v7H7z"/></svg><small>Print bill</small></button>
+                <button type="button" class="order-detail-discount-btn" onclick="openMyOrdersDiscount(${orderIdValue})"${canEdit && hasPermission("new_order", "view") ? "" : " disabled"}><span aria-hidden="true">%</span><small>Discount</small></button>
+                ${!closed && !cancelled ? `<button type="button" class="order-detail-checkout-btn" onclick="${isQrOrder ? `checkoutQrOrder(${orderIdValue})` : `payOpenOrder(${orderIdValue})`}"${canCheckout ? "" : ` disabled title="${esc(checkoutTitle)}"`}>Checkout <span aria-hidden="true">→</span></button>` : ""}
+            `;
             actions.hidden = false;
+        }
+        if (window.__myOrdersDetailMode === "kot" && Number(window.__myOrdersKotOrderId) === Number(order.id)) {
+            await showMyOrdersKOTView(order.id);
+        } else {
+            window.__myOrdersKotRequestToken = (window.__myOrdersKotRequestToken || 0) + 1;
+            setMyOrdersDetailMode("info", order.id);
         }
         document.querySelectorAll(".order-list-card").forEach(card => card.classList.toggle("selected", Number(card.dataset.orderId) === Number(order.id)));
 
@@ -5505,6 +5792,10 @@ function closeOrderDetails() {
     closeOrderDetailsMenu();
     const qrWorkflow = document.getElementById("qrOrderWorkflow");
     if (qrWorkflow) { qrWorkflow.hidden = true; qrWorkflow.innerHTML = ""; }
+    window.__myOrdersKotRequestToken = (window.__myOrdersKotRequestToken || 0) + 1;
+    setMyOrdersDetailMode("info", null);
+    const inlineKot = document.getElementById("ordersInlineKot");
+    if (inlineKot) inlineKot.innerHTML = "";
     window.selectedOrderId = null;
     const title = document.getElementById("orderDetailsPanelTitle");
     const hint = document.getElementById("orderDetailsPanelHint");
@@ -5517,6 +5808,9 @@ function closeOrderDetails() {
     if (empty) empty.hidden = false;
     if (content) { content.hidden = true; content.innerHTML = ""; }
     if (actions) { actions.hidden = true; actions.innerHTML = ""; }
+    const billTotal = document.getElementById("ordersSelectedBillTotal");
+    if (billTotal) { billTotal.hidden = true; billTotal.innerHTML = ""; }
+    document.getElementById("ordersInfoToggle")?.setAttribute("aria-expanded", "false");
     if (toolbar) toolbar.hidden = true;
     document.querySelectorAll(".order-list-card.selected").forEach(card => card.classList.remove("selected"));
 }
@@ -5730,9 +6024,12 @@ function getActiveOrderForTable(tableNumber) {
 }
 
 function selectTableViewTable(tableNumber) {
+    if(String(selectedTableViewNumber)!==String(tableNumber||"")){window.__tableViewKotOrderId=null;window.__tableViewKotRequestToken=(window.__tableViewKotRequestToken||0)+1;}
     selectedTableViewNumber = String(tableNumber || "");
     document.querySelectorAll("#billingTablesGrid .billing-table-card").forEach(card => {
-        card.classList.toggle("selected", card.dataset.tableNumber === selectedTableViewNumber);
+        const selected = card.dataset.tableNumber === selectedTableViewNumber;
+        card.classList.toggle("selected", selected);
+        card.setAttribute("aria-pressed", String(selected));
     });
     const table = (restaurantTables || []).find(entry => String(entry.table_number) === selectedTableViewNumber);
     if (table && String(table.status || "").trim().toLowerCase() === "occupied" && hasPermission("orders", "view") && !getActiveOrderForTable(selectedTableViewNumber)) {
@@ -5776,11 +6073,216 @@ async function startTableViewOrder() {
     }
 }
 
+function tableViewIcon(name) {
+    const paths = {
+        dining: '<path d="M3 10h18v3H3zM6 13v7m12-7v7M8 5h8"/>',
+        people: '<circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 6 0 0 1 12 0v2M16 5a3 3 0 0 1 0 6m2 3a5 5 0 0 1 3 5v1"/>',
+        plus: '<path d="M12 5v14M5 12h14"/>',
+        kot: '<rect x="3" y="2" width="18" height="20" rx="2" fill="currentColor"/><path d="M7 8h10M7 12h10M7 16h6" stroke="#fff"/>',
+        table: '<path d="M20 9a8 8 0 0 0-14-4L3 8m0-5v5h5M4 15a8 8 0 0 0 14 4l3-3m0 5v-5h-5"/>',
+        items: '<path d="M3 8h17m-4-4 4 4-4 4M21 16H4m4-4-4 4 4 4"/>',
+        more: '<circle cx="12" cy="5" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="19" r="1.6" fill="currentColor"/>',
+        discount: '<path d="m5 19 14-14"/><circle cx="7.5" cy="7.5" r="2.5"/><circle cx="16.5" cy="16.5" r="2.5"/>',
+        print: '<path d="M7 8V3h10v5M6 17H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2M7 14h10v7H7zM18 11h.01"/>',
+        checkout: '<path d="M10 4H5v16h5m4-13 5 5-5 5M8 12h11"/>'
+    };
+    return `<svg class="table-view-icon" viewBox="0 0 24 24" aria-hidden="true">${paths[name] || ""}</svg>`;
+}
+
+function tableViewAge(value) {
+    const timestamp = parsePOSDate(value).getTime();
+    if (!Number.isFinite(timestamp)) return "";
+    const minutes = Math.max(0, Math.floor((Date.now() - timestamp) / 60000));
+    return minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+}
+
+
+let tableViewItemEditorState = null;
+
+async function beginTableViewBillingEditor(orderId,mode){
+    if(tableViewItemEditorState)return null;
+    const fields=[...document.querySelectorAll("#new-order input, #new-order select, #new-order textarea, #billingAdjustmentsDialog input, #billingAdjustmentsDialog select, #billingDiscountReason")].map(node=>({node,value:node.value,checked:node.checked}));
+    const snapshot={cart,cartItemCancellationReasons,currentOpenOrderId,currentOpenOrderData,orderType,
+        selectedPOSChannelKey,currentBillingPOSModuleKey,currentBillingPax,billingOverrideBaseline,
+        billingDiscountSelectionSnapshot,billingDiscountOverridePercent,fields};
+    const state={snapshot,orderId:Number(orderId),mode,saving:false};
+    tableViewItemEditorState=state;
+    const opened=await editOpenOrder(orderId,{stayOnTableView:true});
+    if(!opened){restoreTableViewItemEditorDraft();return null;}
+    return state;
+}
+
+async function openTableViewDiscountEditor(orderId){
+    const state=await beginTableViewBillingEditor(orderId,"discount");
+    if(!state)return;
+    if(!document.getElementById("billingAdjustmentsDialog")){restoreTableViewItemEditorDraft();return;}
+    openBillingAdjustmentsDialog();
+}
+
+function canCheckoutTableViewDiscountOrder(){
+    const order=currentOpenOrderData?.order;
+    const status=String(order?.status||"").toLowerCase();
+    return hasPermission("payments","create")&&hasPermission("new_order","view")&&
+        !["completed","cancelled"].includes(status)&&(!isQrTrackedOrder(order)||status==="ready");
+}
+
+async function saveTableViewDiscountEditor(checkout=false){
+    const state=tableViewItemEditorState;
+    if(!state||state.mode!=="discount"||state.saving)return;
+    if(checkout&&!canCheckoutTableViewDiscountOrder())return;
+    state.saving=true;
+    const save=document.getElementById("billingAdjustmentApplyButton");
+    const pay=document.getElementById("billingDiscountCheckoutButton");
+    if(save)save.disabled=true;
+    if(pay)pay.disabled=true;
+    try{
+        const result=await saveOpenOrder();
+        if(!result?.success)return;
+        closeBillingAdjustmentsDialog({keepTableViewDraft:true});
+        restoreTableViewItemEditorDraft();
+        await renderTableViewOrderPanel(selectedTableViewNumber);
+        if(checkout)await payOpenOrder(result.orderId);
+    }finally{
+        state.saving=false;
+        if(save)save.disabled=false;
+        if(pay)pay.disabled=false;
+    }
+}
+
+async function openTableViewItemEditor(orderId) {
+    const overlay=document.getElementById("tableViewItemEditor");
+    if(!overlay)return;
+    const state=await beginTableViewBillingEditor(orderId,"items");
+    if(!state)return;
+    await loadMenu();
+    const title = document.getElementById("tableViewItemEditorTitle");
+    if (title) title.textContent = `Edit items · ${document.getElementById("tableNumber")?.value || "Table"}`;
+    const search = document.getElementById("tableViewItemSearch");
+    if (search) search.value = "";
+    const category = document.getElementById("tableViewItemCategory");
+    const categories = [...new Set(currentMenu.filter(item => item.available !== false && isMenuItemAvailableOnSaleChannel(item))
+        .map(item => String(item.category || "Uncategorized")))].sort((a,b) => a.localeCompare(b));
+    if (category) category.innerHTML = '<option value="">All categories</option>' + categories.map(name => `<option value="${esc(name)}">${esc(name)}</option>`).join("");
+    tableViewItemEditorState.initialCart = JSON.stringify(cart);
+    overlay.hidden = false;
+    renderTableViewItemEditorMenu();
+    renderTableViewItemEditorCart();
+    search?.focus();
+}
+
+function restoreTableViewItemEditorDraft() {
+    const snapshot = tableViewItemEditorState?.snapshot;
+    if (!snapshot) return;
+    ({ cart, cartItemCancellationReasons, currentOpenOrderId, currentOpenOrderData, orderType,
+        selectedPOSChannelKey, currentBillingPOSModuleKey, currentBillingPax,
+        billingOverrideBaseline, billingDiscountSelectionSnapshot, billingDiscountOverridePercent } = snapshot);
+    renderBillingSaleChannelOptions();
+    snapshot.fields.forEach(({ node, value, checked }) => {
+        if (node.isConnected) { node.value = value; if (typeof checked === "boolean") node.checked = checked; }
+    });
+    tableViewItemEditorState = null;
+    const overlay = document.getElementById("tableViewItemEditor");
+    if (overlay) overlay.hidden = true;
+    updateCart();
+}
+
+function closeTableViewItemEditor(force = false) {
+    const state = tableViewItemEditorState;
+    if (!state || state.saving) return;
+    if (!force && state.initialCart && JSON.stringify(cart) !== state.initialCart &&
+        !confirm("Discard the item changes to this order?")) return;
+    restoreTableViewItemEditorDraft();
+}
+
+function renderTableViewItemEditorMenu() {
+    const grid = document.getElementById("tableViewItemMenu");
+    if (!grid || !tableViewItemEditorState) return;
+    const query = String(document.getElementById("tableViewItemSearch")?.value || "").trim().toLocaleLowerCase();
+    const category = document.getElementById("tableViewItemCategory")?.value || "";
+    const items = currentMenu.filter(item => item.available !== false && isMenuItemAvailableOnSaleChannel(item) &&
+        (!category || String(item.category || "Uncategorized") === category) &&
+        (!query || [item.name, item.sku, item.category].some(value => String(value || "").toLocaleLowerCase().includes(query))));
+    grid.innerHTML = items.map(item => {
+        const variants = getAvailableMenuVariants(item);
+        const unavailable = Array.isArray(item.variants) && item.variants.length > 0 && !variants.length;
+        const price = variants.length ? Math.min(...variants.map(variant => resolveMenuPrice(item, variant))) : resolveMenuPrice(item);
+        return `<button type="button" class="table-item-editor-card" data-menu-id="${Number(item.id)}"${unavailable ? " disabled" : ""}>
+            <span class="table-item-editor-image">${item.image_url || item.imageUrl ? `<img src="${esc(item.image_url || item.imageUrl)}" alt="">` : billingCutleryIcon()}</span>
+            <span><strong>${esc(item.name)}</strong><small>${unavailable ? "Unavailable" : (variants.length > 1 ? "From " : "") + money(price)}</small></span>
+        </button>`;
+    }).join("") || '<p class="table-item-editor-empty">No matching menu items.</p>';
+    grid.querySelectorAll("[data-menu-id]").forEach(button => button.addEventListener("click", () => {
+        const item = currentMenu.find(entry => Number(entry.id) === Number(button.dataset.menuId));
+        if (item) selectBillingMenuItem(item);
+    }));
+}
+
+function renderTableViewItemEditorCart() {
+    if (!tableViewItemEditorState) return;
+    const box = document.getElementById("tableViewItemCart");
+    const total = document.getElementById("tableViewItemTotal");
+    if (!box || !total) return;
+    box.innerHTML = cart.map((item, index) => `<div class="table-item-editor-line">
+        <div><strong>${esc(item.name)}</strong><small>${money(item.price)} each</small></div>
+        <div class="table-item-editor-stepper"><button type="button" onclick="changeCartQuantity(${index},-1)" aria-label="Decrease quantity">−</button><span>${Number(item.quantity)}</span><button type="button" onclick="changeCartQuantity(${index},1)" aria-label="Increase quantity">+</button></div>
+    </div>`).join("") || '<p class="table-item-editor-empty">No items on this bill.</p>';
+    total.textContent = money(getBillingBreakdown().total);
+}
+
+async function saveTableViewItemEditor() {
+    const state = tableViewItemEditorState;
+    if (!state || state.saving) return;
+    const button = document.getElementById("tableViewItemSave");
+    state.saving = true;
+    if (button) { button.disabled = true; button.textContent = "Saving…"; }
+    try {
+        const result = await saveOpenOrder();
+        if (result?.success) {
+            restoreTableViewItemEditorDraft();
+            await renderTableViewOrderPanel(selectedTableViewNumber);
+        }
+    } finally {
+        state.saving = false;
+        if (button) { button.disabled = false; button.textContent = "Save order"; }
+    }
+}
+
+function billingCutleryIcon() {
+    return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3v6a3 3 0 0 0 3 3v9m3-18v6a3 3 0 0 1-3 3M17 21V3c-3 3-4 7-4 11h4"/></svg>';
+}
+
+function tableViewCardMarkup(table, order, status, active, areaName) {
+    const printed = Boolean(order?.bill_printed_at);
+    const visualStatus = printed ? "bill-printed" : status;
+    const statusLabel = printed ? "Bill printed" : status === "occupied" ? "Open" : status === "reserved" ? "Reserved" : "Vacant";
+    const number = String(table.table_number || "");
+    const handlerValue = JSON.stringify(number).replace(/"/g, "&quot;");
+    const guests = order ? Number(order.pax || 0) : Number(table.capacity || 0);
+    const age = order ? tableViewAge(order.created_at) : "";
+    const activity = '<svg class="table-view-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h4l3-7 4 14 3-7h6"/></svg>';
+    return `<button type="button" class="billing-table-card table-view-tile ${esc(visualStatus)} ${active ? "selected" : ""}"
+        data-table-number="${esc(number)}" data-area-id="${esc(table.area_id || "")}"
+        data-table-status="${esc(status)}" data-bill-printed="${printed}" data-table-search="${esc(number + " " + areaName)}"
+        aria-label="${esc(number + ", " + statusLabel)}" aria-pressed="${active}" onclick="selectTableViewTable(${handlerValue})">
+        <strong class="table-view-tile-name">${esc(number)}</strong>
+        <span class="table-view-tile-bottom">
+            <span class="table-view-tile-guests" title="${order ? "Guests" : "Seats"}">${tableViewIcon("people")} ${guests || "—"}</span>
+            <span class="table-view-tile-values">${age ? `<small>${activity}${esc(age)}</small>` : ""}${order ? `<strong>${money(order.total)}</strong>` : ""}</span>
+        </span>
+    </button>`;
+}
+
+async function openTableViewOrderEditor(orderId, section) {
+    if(section==="discount")return openTableViewDiscountEditor(orderId);
+    await editOpenOrder(orderId);
+    if (Number(currentOpenOrderId) !== Number(orderId) || !document.getElementById("new-order")?.classList.contains("active-page")) return;
+    if (section === "customer") await openBillingCustomerPanel();
+    if (section === "discount") openBillingAdjustmentsDialog();
+}
+
 function setTableViewFilter(filter) {
-    const allowed = ["all", "available", "occupied", "reserved"];
+    const allowed = ["all", "available", "occupied", "reserved", "bill_printed"];
     tableViewStatusFilter = allowed.includes(String(filter).toLowerCase()) ? String(filter).toLowerCase() : "all";
-    const grid = document.getElementById("billingTablesGrid");
-    if (grid) grid.scrollTop = 0;
     document.querySelectorAll("[data-table-view-filter]").forEach(button => {
         const active = button.dataset.tableViewFilter === tableViewStatusFilter;
         button.classList.toggle("active", active);
@@ -5792,36 +6294,38 @@ function setTableViewFilter(filter) {
 function setTableViewAreaFilter(areaId) {
     const value = String(areaId || "all");
     tableViewAreaFilter = value === "all" || appSettings.tableAreas.some(area => area.id === value) ? value : "all";
-    const grid = document.getElementById("billingTablesGrid");
-    if (grid) grid.scrollTop = 0;
-    renderTableViewAreaFilters();
+    const select = document.getElementById("tableViewAreaFilters");
+    if (select) select.value = tableViewAreaFilter;
     applyTableViewFilter();
 }
 
-function applyTableViewFilter() {
+function applyTableViewFilter(refreshPanel = false) {
     const grid = document.getElementById("billingTablesGrid");
-    if (!grid) return;
+    if (!grid || !document.getElementById("table-view")?.classList.contains("active-page")) return;
+    const query = String(document.getElementById("tableViewSearch")?.value || "").trim().toLocaleLowerCase();
     const cards = [...grid.querySelectorAll(".billing-table-card")];
-    const visibleCards = cards.filter(card =>
-        (tableViewStatusFilter === "all" || card.dataset.tableStatus === tableViewStatusFilter)
-        && (tableViewAreaFilter === "all" || card.dataset.areaId === tableViewAreaFilter)
-    );
+    const visibleCards = cards.filter(card => {
+        const matchesStatus = tableViewStatusFilter === "all" ||
+            (tableViewStatusFilter === "bill_printed" ? card.dataset.billPrinted === "true" : card.dataset.tableStatus === tableViewStatusFilter);
+        return matchesStatus && (tableViewAreaFilter === "all" || card.dataset.areaId === tableViewAreaFilter)
+            && String(card.dataset.tableSearch || card.dataset.tableNumber || "").toLocaleLowerCase().includes(query);
+    });
     cards.forEach(card => { card.hidden = !visibleCards.includes(card); });
-    setText("tableViewVisibleCount", tableViewStatusFilter === "all"
-        ? `${cards.length} ${cards.length === 1 ? "table" : "tables"}`
-        : `${visibleCards.length} ${tableViewStatusFilter} ${visibleCards.length === 1 ? "table" : "tables"}`);
-
-    const visibleSelection = visibleCards.find(card => card.dataset.tableNumber === selectedTableViewNumber);
     if (!visibleCards.length) {
+        selectedTableViewNumber = "";
+        ++tableViewOrderRequestToken;
         const panel = document.getElementById("tableViewOrderPanel");
-        const areaName = appSettings.tableAreas.find(area => area.id === tableViewAreaFilter)?.name;
-        if (panel) panel.innerHTML = `<div class="table-view-empty"><span aria-hidden="true">▦</span><strong>No tables match these filters</strong><p>${areaName ? `There are no ${tableViewStatusFilter === "all" ? "" : `${esc(tableViewStatusFilter)} `}tables in ${esc(areaName)}.` : `There are no ${esc(tableViewStatusFilter)} tables right now.`} Choose another area or status to see more tables.</p></div>`;
+        if (panel) panel.innerHTML = `<div class="table-view-empty"><strong>No matching tables</strong><p>Clear the search or choose another filter.</p></div>`;
         return;
     }
-    const nextSelection = visibleSelection || visibleCards[0];
-    selectedTableViewNumber = nextSelection.dataset.tableNumber || "";
-    cards.forEach(card => card.classList.toggle("selected", card === nextSelection));
-    renderTableViewOrderPanel(selectedTableViewNumber);
+    const previous = selectedTableViewNumber;
+    const next = visibleCards.find(card => card.dataset.tableNumber === previous) || visibleCards[0];
+    selectedTableViewNumber = next.dataset.tableNumber || "";
+    cards.forEach(card => {
+        card.classList.toggle("selected", card === next);
+        card.setAttribute("aria-pressed", String(card === next));
+    });
+    if (refreshPanel || previous !== selectedTableViewNumber) renderTableViewOrderPanel(selectedTableViewNumber);
 }
 
 async function refreshTableViewOrderData() {
@@ -5974,62 +6478,156 @@ async function renderTableViewOrderPanel(tableNumber = selectedTableViewNumber) 
         const canEditOrder = normalizedStatus === "completed"
             ? (order.bill_printed_at ? hasPermission("orders", "edit_after_print") || hasPermission("orders", "edit_closed") : hasPermission("orders", "edit_closed"))
             : normalizedStatus !== "cancelled" && (hasPermission("orders", "edit_open") || hasPermission("orders", "edit"));
-        const checkoutTitle = !hasPermission("payments", "create") || !hasPermission("new_order", "view")
-            ? "Checkout access is required to complete this order."
-            : isQrOrder && normalizedStatus !== "ready"
-                ? "Accept this QR order and mark it ready before checkout."
-                : "Checkout";
         const orderId = Number(order.id);
         const isClosed = ["completed", "cancelled"].includes(normalizedStatus);
-        const customerMarkup = order.customer_name || order.customer_phone || order.customer_email || order.customer_gstin || order.customer_address
-            ? `<div class="table-view-customer"><strong>Customer</strong><span>${esc(order.customer_name || "")}${order.customer_phone ? ` · ${esc(order.customer_phone)}` : ""}${order.customer_email ? ` · ${esc(order.customer_email)}` : ""}${order.customer_gstin ? `<small>GSTIN: ${esc(order.customer_gstin)}</small>` : ""}${order.customer_address ? `<small>${esc(order.customer_address)}${order.customer_city ? `, ${esc(order.customer_city)}` : ""}${order.customer_state ? `, ${esc(order.customer_state)}` : ""}</small>` : ""}</span></div>`
-            : "";
-        const itemRows = items.map(item => `<tr><td>${esc(item.item_name || "Item")}${formatItemOptionNames(item.options) ? `<small>${esc(formatItemOptionNames(item.options))}</small>` : ""}</td><td>${Number(item.quantity || 0)}</td><td>${money(item.price)}</td><td>${money(item.line_total)}</td></tr>`).join("");
-        const orderDate = order.created_at ? formatPOSDateTime(order.created_at) : "";
-        const tableAndPax = `${order.table_number || table.table_number}${Number(order.pax) > 0 ? ` · ${Number(order.pax)} PAX` : ""}`;
+        const canEdit = canEditOrder && hasPermission("new_order", "view");
+        const canTransfer = canEdit && !isClosed;
+        const checkoutTitle = !hasPermission("payments", "create") || !hasPermission("new_order", "view")
+            ? "Checkout access is required to complete this order."
+            : isQrOrder && normalizedStatus !== "ready" ? "Accept this QR order and mark it ready before checkout." : "Checkout";
+        const itemCount = items.reduce((sum, item) => sum + Number(item.quantity || 0), 0);
+        const serverName = order.server_name || order.sale_by || order.created_by_name || table.server_name || "";
+        const itemRows = items.map(item => {
+            const foodType = String(item.food_type || item.veg_type || "").toLowerCase();
+            const vegClass = item.is_veg === true || foodType === "veg" || foodType === "vegetarian" ? "veg"
+                : item.is_veg === false || foodType === "non-veg" ? "non-veg" : "";
+            const options = formatItemOptionNames(item.options);
+            return `<div class="table-view-bill-item">
+                <span class="table-view-food-mark ${vegClass}" aria-hidden="true"></span>
+                <span class="table-view-bill-item-name">${esc(item.item_name || "Item")}${options ? `<small>${esc(options)}</small>` : ""}</span>
+                <span class="table-view-bill-qty">QTY : <strong>${String(Number(item.quantity || 0)).padStart(2, "0")}</strong></span>
+                <strong class="table-view-bill-price">${money(item.line_total)}</strong>
+            </div>`;
+        }).join("");
         panel.innerHTML = `
-            <div class="table-view-order-heading">
-                <div><span class="eyebrow">OPEN TABLE ORDER</span><h3>${esc(table.table_number)}</h3><p>${esc(order.order_number || `Order #${order.id}`)}${orderDate ? ` · ${esc(orderDate)}` : ""}</p></div>
-                <span class="table-view-state ${esc(normalizedStatus.replace(/[^a-z0-9_-]/g, ""))}">${esc(status)}</span>
+            <div class="table-view-bill-heading">
+                <div><div class="table-view-bill-title"><strong>${esc(table.table_number)}</strong><span class="table-view-bill-divider"></span><span>${itemCount} ${itemCount === 1 ? "Item" : "Items"}</span></div>
+                <small>Sale By: ${esc(serverName || "—")}</small></div>
+                <button type="button" class="table-view-customer-link" onclick="openTableViewOrderEditor(${orderId},'customer')" ${canEdit ? "" : "disabled"}>Add Customer Info</button>
             </div>
-            <div class="orders-detail-toolbar table-view-order-toolbar" aria-label="Order details actions">
-                <button type="button" class="orders-detail-tool" onclick="editOpenOrder(${orderId})" aria-label="Edit order" title="${canEditOrder ? "Edit order" : "You do not have permission to edit this order."}"${canEditOrder ? "" : " disabled"}><span class="orders-detail-tool-icon" aria-hidden="true">✎</span><small>Edit Order</small></button>
-                <button type="button" class="orders-detail-tool" onclick="openOrderKOTView(${orderId})" aria-label="KOT view" title="KOT view"><span class="orders-detail-tool-icon orders-kot-grid-icon" aria-hidden="true"><i></i><i></i><i></i><i></i></span><small>KOT View</small></button>
-                <button type="button" class="orders-detail-tool active" data-table-order-info="true" onclick="focusTableViewOrderInfo()" aria-label="Order info" title="Order info"><span class="orders-detail-tool-icon" aria-hidden="true">ⓘ</span><small>Order Info</small></button>
+            <div class="table-view-bill-tools" aria-label="Table order actions">
+                <button type="button" class="table-view-edit-items" onclick="openTableViewItemEditor(${orderId})" ${canEdit ? "" : "disabled"}>Edit Items</button>
+                <button id="tableViewKotToggle" type="button" onclick="toggleTableViewKOTView(${orderId})" aria-label="Toggle kitchen tickets" aria-pressed="false">${tableViewIcon("kot")}<small>KOT View</small></button>
+                <button type="button" onclick="openTableViewTransferTable(${orderId})" ${canTransfer ? "" : 'disabled title="Open-order edit access is required to transfer this table."'}>${tableViewIcon("table")}<small>Transfer<br>Table</small></button>
+                <button type="button" onclick="openTableViewTransferItems(${orderId})" ${(canTransfer && (hasFeaturePermission(order.bill_printed_at ? "transfer_items_after_bill_print" : "transfer_items_before_bill_print") || hasFeaturePermission("transfer_items_before_bill_print") || hasFeaturePermission("transfer_items_after_bill_print"))) ? "" : 'disabled title="Item-transfer access is required."'}>${tableViewIcon("items")}<small>Transfer<br>Items</small></button>
                 <div class="orders-detail-more-wrap table-view-order-more-wrap">
-                    <button id="tableViewOrderMoreButton" type="button" class="orders-detail-tool" onclick="toggleTableViewOrderMoreMenu(event,${orderId})" aria-haspopup="menu" aria-expanded="false" aria-label="More order actions" title="More info"><span class="orders-detail-tool-icon orders-kebab-icon" aria-hidden="true">⋮</span><small>More Info</small></button>
+                    <button id="tableViewOrderMoreButton" type="button" onclick="toggleTableViewOrderMoreMenu(event,${orderId})" aria-haspopup="menu" aria-expanded="false" aria-label="More order actions">${tableViewIcon("more")}<small>More</small></button>
                     <div id="tableViewOrderMoreMenu" class="orders-detail-more-menu" role="menu" hidden></div>
                 </div>
             </div>
             <div id="tableViewQrOrderWorkflow" class="qr-order-workflow" hidden></div>
-            <div id="tableViewOrderInfoContent" class="table-view-order-info">
-                <div class="table-view-order-summary">
-                    <div><span>Sale channel</span><strong>${esc(order.sale_channel || order.order_type || "-")}</strong></div>
-                    <div><span>Table</span><strong>${esc(tableAndPax)}</strong></div>
-                    <div><span>Status</span><strong>${esc(status)}</strong></div>
-                    <div><span>Payment mode</span><strong>${esc(order.payment_method || "Unpaid")}</strong></div>
-                    ${order.non_chargeable_reason ? `<div><span>Non-chargeable reason</span><strong>${esc(order.non_chargeable_reason)}</strong></div>` : ""}
-                </div>
-                ${customerMarkup}
-                <div class="table-view-order-items"><div class="table-container"><table><thead><tr><th>Item</th><th>Qty</th><th>Price</th><th>Total</th></tr></thead><tbody>${itemRows || `<tr><td colspan="4">No items on this order.</td></tr>`}</tbody></table></div></div>
-                <div class="table-view-order-totals">
-                    <div><span>Subtotal</span><strong>${money(order.subtotal)}</strong></div>
-                    <div><span>GST</span><strong>${money(order.gst)}</strong></div>
-                    ${Number(order.discount || 0) > 0 ? `<div><span>${order.discount_adjustment_name || order.marketing_deal_name ? `Discount · ${esc(order.discount_adjustment_name || order.marketing_deal_name)}` : "Discount"}</span><strong>−${money(order.discount)}</strong></div>` : ""}
-                    ${Number(order.service_charge || 0) > 0 ? `<div><span>${order.charge_adjustment_name ? `Charge · ${esc(order.charge_adjustment_name)}` : "Charges"}</span><strong>${money(order.service_charge)}</strong></div>` : ""}
-                    <div class="table-view-total"><span>Total</span><strong>${money(order.total)}</strong></div>
-                    <div><span>Amount collected</span><strong>${money(amountCollected)}</strong></div>
-                    <div class="table-view-due"><span>Amount due</span><strong>${money(amountDue)}</strong></div>
-                </div>
+            <div id="tableViewOrderInfoContent" class="table-view-bill-items">
+                ${itemRows || '<div class="table-view-no-items">No items on this order.</div>'}
             </div>
-            <div class="table-view-order-actions">
-                <button type="button" class="order-detail-preview-btn" onclick="viewOrderBill(${orderId})">Bill Preview</button>
-                <button type="button" class="order-detail-print-btn" onclick="printTableViewOrder(${orderId})"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 8V3h10v5M7 17H5a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-2M7 14h10v7H7z"/></svg>Print bill</button>
-                ${!isClosed ? `<button type="button" class="order-detail-checkout-btn" onclick="${isQrOrder ? `checkoutQrOrder(${orderId})` : `payOpenOrder(${orderId})`}"${canCheckout ? "" : ` disabled title="${esc(checkoutTitle)}"`}>Checkout <span aria-hidden="true">→</span></button>` : ""}
+            <div id="tableViewInlineKot" class="orders-inline-kot table-view-inline-kot" hidden></div>
+            <div class="table-view-bill-total">
+                <button type="button" class="table-view-bill-label" onclick="viewOrderBill(${orderId})" aria-label="Preview bill">Bill</button>
+                <div><small>Total number of items</small><strong>Bill Amount</strong></div>
+                <div class="table-view-bill-total-value"><small>${String(itemCount).padStart(2, "0")}</small><strong>${money(order.total)}</strong></div>
+            </div>
+            <div class="table-view-bill-actions">
+                <button type="button" onclick="openTableViewOrderEditor(${orderId},'discount')" ${canEdit ? "" : "disabled"}>${tableViewIcon("discount")}<small>Discount</small></button>
+                <button type="button" onclick="printTableViewOrder(${orderId})">${tableViewIcon("print")}<small>Print bill</small></button>
+                ${!isClosed ? `<button type="button" class="table-view-checkout" onclick="${isQrOrder ? `checkoutQrOrder(${orderId})` : `payOpenOrder(${orderId})`}" ${canCheckout ? "" : `disabled title="${esc(checkoutTitle)}"`}>${tableViewIcon("checkout")}<span>Checkout</span></button>` : ""}
             </div>`;
         renderQrOrderWorkflow(order, "tableViewQrOrderWorkflow", true);
+        if(Number(window.__tableViewKotOrderId)===orderId)showTableViewKOTView(orderId);
+        else if(window.__tableViewKotOrderId){window.__tableViewKotOrderId=null;window.__tableViewKotRequestToken=(window.__tableViewKotRequestToken||0)+1;}
     } catch (error) {
         if (requestToken === tableViewOrderRequestToken) panel.innerHTML = `<div class="table-view-empty table-view-empty-inline"><span aria-hidden="true">!</span><strong>Couldn’t load this order</strong><p>${esc(error.message || "Refresh the table view and try again.")}</p></div>`;
+    }
+}
+
+function closeTableViewTransferDialog() {
+    document.getElementById("tableViewTransferDialog")?.remove();
+}
+
+function tableViewTransferOrderTargets(sourceOrderId) {
+    return (restaurantTables || []).map(table => {
+        const order = getActiveOrderForTable(table.table_number);
+        return { table, order };
+    }).filter(entry => entry.order && Number(entry.order.id) !== Number(sourceOrderId)
+        && String(entry.order.order_type || "").toLowerCase() === "dine-in"
+        && ["open", "pending", "preparing", "ready"].includes(String(entry.order.status || "").toLowerCase()));
+}
+
+function openTableViewTransferTable(orderId) {
+    const detail = currentOrderForDetails;
+    const order = detail?.order;
+    if (!order || Number(order.id) !== Number(orderId)) return showProfileToast("Refresh this table before transferring it.");
+    const options = (restaurantTables || []).filter(table => String(table.table_number) !== String(order.table_number)
+        && String(table.status || "").trim().toLowerCase() === "available"
+        && !getActiveOrderForTable(table.table_number)
+        && (!Number(table.capacity) || Number(table.capacity) >= Math.max(1, Number(order.pax) || 1)));
+    const optionHtml = options.map(table => `<option value="${esc(table.table_number)}">${esc(table.table_number)}${Number(table.capacity) > 0 ? ` · ${Number(table.capacity)} seats` : ""}</option>`).join("");
+    document.getElementById("tableViewTransferDialog")?.remove();
+    const dialog = document.createElement("div");
+    dialog.id = "tableViewTransferDialog";
+    dialog.className = "table-view-transfer-overlay";
+    dialog.dataset.orderId = String(orderId);
+    dialog.dataset.mode = "table";
+    dialog.innerHTML = `<section class="table-view-transfer-dialog" role="dialog" aria-modal="true" aria-labelledby="tableViewTransferTitle">
+        <header><div><span class="eyebrow">MOVE THE WHOLE ORDER</span><h2 id="tableViewTransferTitle">Transfer table</h2></div><button type="button" class="table-view-transfer-close" onclick="closeTableViewTransferDialog()" aria-label="Close">×</button></header>
+        <p class="table-view-transfer-copy">Move <strong>${esc(order.order_number || "this order")}</strong> from <strong>${esc(order.table_number)}</strong> to a vacant table.</p>
+        ${options.length ? `<label class="table-view-transfer-field">Destination table<select id="tableViewTransferDestination">${optionHtml}</select></label>` : `<div class="table-view-transfer-empty">There are no vacant tables with enough seats for this order.</div>`}
+        <footer><button type="button" class="table-view-transfer-cancel" onclick="closeTableViewTransferDialog()">Cancel</button><button type="button" class="table-view-transfer-submit" onclick="submitTableViewTransfer()" ${options.length ? "" : "disabled"}>Transfer table</button></footer>
+    </section>`;
+    dialog.addEventListener("click", event => { if (event.target === dialog) closeTableViewTransferDialog(); });
+    document.body.appendChild(dialog);
+}
+
+function openTableViewTransferItems(orderId) {
+    const detail = currentOrderForDetails;
+    const order = detail?.order;
+    const items = Array.isArray(detail?.items) ? detail.items : [];
+    if (!order || Number(order.id) !== Number(orderId)) return showProfileToast("Refresh this table before transferring items.");
+    if (items.length < 2) return showProfileToast("At least two item lines are needed so one can stay on this order.");
+    const targets = tableViewTransferOrderTargets(orderId);
+    const targetOptions = targets.map(({ table, order: targetOrder }) => `<option value="${Number(targetOrder.id)}">${esc(table.table_number)} · ${esc(targetOrder.order_number || "Open order")}</option>`).join("");
+    const itemRows = items.map(item => `<label class="table-view-transfer-item"><input type="checkbox" value="${Number(item.id)}"><span>${esc(item.item_name || "Item")}${formatItemOptionNames(item.options) ? `<small>${esc(formatItemOptionNames(item.options))}</small>` : ""}</span><strong>× ${Number(item.quantity) || 0}</strong></label>`).join("");
+    document.getElementById("tableViewTransferDialog")?.remove();
+    const dialog = document.createElement("div");
+    dialog.id = "tableViewTransferDialog";
+    dialog.className = "table-view-transfer-overlay";
+    dialog.dataset.orderId = String(orderId);
+    dialog.dataset.mode = "items";
+    dialog.dataset.itemCount = String(items.length);
+    dialog.innerHTML = `<section class="table-view-transfer-dialog table-view-transfer-items-dialog" role="dialog" aria-modal="true" aria-labelledby="tableViewTransferTitle">
+        <header><div><span class="eyebrow">MOVE SELECTED LINES</span><h2 id="tableViewTransferTitle">Transfer items</h2></div><button type="button" class="table-view-transfer-close" onclick="closeTableViewTransferDialog()" aria-label="Close">×</button></header>
+        <label class="table-view-transfer-field">Destination open table<select id="tableViewTransferDestination">${targetOptions}</select></label>
+        ${targets.length ? `<div class="table-view-transfer-list" role="group" aria-label="Items to transfer">${itemRows}</div><p class="table-view-transfer-note">Choose complete item lines. Keep at least one line on this order. Existing kitchen tickets move with their items.</p>` : `<div class="table-view-transfer-empty">No other open table orders are available. Open an order on the destination table first.</div>`}
+        <footer><button type="button" class="table-view-transfer-cancel" onclick="closeTableViewTransferDialog()">Cancel</button><button type="button" class="table-view-transfer-submit" onclick="submitTableViewTransfer()" ${targets.length ? "" : "disabled"}>Transfer items</button></footer>
+    </section>`;
+    dialog.addEventListener("click", event => { if (event.target === dialog) closeTableViewTransferDialog(); });
+    document.body.appendChild(dialog);
+}
+
+async function submitTableViewTransfer() {
+    const dialog = document.getElementById("tableViewTransferDialog");
+    if (!dialog) return;
+    const sourceOrderId = Number(dialog.dataset.orderId);
+    const destination = document.getElementById("tableViewTransferDestination");
+    const submit = dialog.querySelector(".table-view-transfer-submit");
+    if (!sourceOrderId || !destination?.value || !submit || submit.disabled) return;
+    const mode = dialog.dataset.mode;
+    const body = mode === "table"
+        ? { transferTable: true, destinationTableNumber: destination.value }
+        : { transferItems: true, destinationOrderId: Number(destination.value), orderItemIds: [...dialog.querySelectorAll(".table-view-transfer-item input:checked")].map(input => Number(input.value)) };
+    if (mode === "items" && (!body.orderItemIds.length || body.orderItemIds.length >= Number(dialog.dataset.itemCount || 0))) {
+        return showProfileToast("Select one or more lines, and leave at least one line on the current order.");
+    }
+    submit.disabled = true;
+    submit.textContent = "Transferring…";
+    try {
+        await api(`/orders/${sourceOrderId}`, { method: "PUT", body: JSON.stringify(body) });
+        if (mode === "table") selectedTableViewNumber = String(body.destinationTableNumber);
+        closeTableViewTransferDialog();
+        showProfileToast(mode === "table" ? "Table transferred successfully." : "Items transferred successfully.");
+        await refreshTableViewOrderData();
+    } catch (error) {
+        showProfileToast(error.message || "Transfer failed. Refresh the table and try again.", true);
+        submit.disabled = false;
+        submit.textContent = mode === "table" ? "Transfer table" : "Transfer items";
     }
 }
 
@@ -6170,6 +6768,7 @@ async function loadTables() {
                 const active = tableViewActive
                     ? String(selectedTableViewNumber) === String(table.table_number)
                     : document.getElementById("tableNumber")?.value === table.table_number;
+                if (tableViewActive) return tableViewCardMarkup(table, activeOrder, status, active, areaName);
                 const label = activeOrder ? String(activeOrder.status || "Open") : status === "occupied" ? "Occupied" : status === "reserved" ? "Reserved" : "Available";
                 return `
                     <button type="button"
@@ -6186,6 +6785,10 @@ async function loadTables() {
                         ${activeOrder ? `<small class="billing-table-order-ref">${esc(activeOrder.order_number || `Order #${activeOrder.id}`)} · ${money(activeOrder.total)}</small>` : ""}
                     </button>`;
             }).join("") || `<div class="billing-table-empty">No tables configured.</div>`;
+            if (tableViewActive && hasPermission("tables", "create")) {
+                billingGrid.querySelector(".billing-table-empty")?.remove();
+                billingGrid.insertAdjacentHTML("beforeend", '<button type="button" class="table-view-add-tile" onclick="openAdhocTableDrawer()"><span>＋</span><strong>Add Table</strong></button>');
+            }
             billingGrid.scrollTop = billingGridScrollTop;
             if (tableViewActive) {
                 document.querySelectorAll("[data-table-view-filter]").forEach(button => {
@@ -6194,7 +6797,7 @@ async function loadTables() {
                     button.setAttribute("aria-pressed", String(active));
                 });
                 updateTableViewFilterCounts();
-                applyTableViewFilter();
+                applyTableViewFilter(true);
             }
         }
 
@@ -9245,17 +9848,264 @@ function setCartItemDiscount(index,ruleId){
     updateBillingAdjustmentSummary();
 }
 
+function billingDiscountPickerRules(){
+    const select=document.getElementById("billingDiscountSelect");
+    const entries=Array.from(select?.options||[]).filter(option=>option.value).map(option=>{
+        const id=option.value;
+        const rule=id.startsWith("marketing:")
+            ? marketingDeals.find(deal=>String(deal.id)===id.slice("marketing:".length))
+            : billingAdjustments.find(item=>String(item.id)===id);
+        return {id,rule,name:String(rule?.name||option.textContent||""),disabled:option.disabled,
+            description:String(rule?.description||""),label:option.textContent||""};
+    });
+    const listed=new Set(entries.map(entry=>entry.id));
+    for(const rule of billingAdjustments){
+        if(rule.kind!=="discount"||rule.active===false||listed.has(String(rule.id)))continue;
+        const amount=rule.calculation==="percent"?`${Number(rule.value||0)}%`:money(rule.value);
+        const channelName=getSaleChannel(rule.applies_to)?.label||rule.applies_to;
+        const scope=rule.application_level==="item"?"Select on individual items":channelName&&channelName!=="all"?"Available on "+channelName:"Unavailable on this sale channel";
+        entries.push({id:String(rule.id),rule,name:String(rule.name||"Discount"),disabled:true,
+            description:`${amount} · ${scope}`,label:scope,actionLabel:rule.application_level==="item"?"Per item":"Unavailable"});
+    }
+    return entries;
+}
+
+function renderBillingDiscountEditButton(entry) {
+    const reason = entry.rule.application_level === "item" ? "Select this discount on an individual item"
+        : entry.disabled ? "This discount is unavailable on the order's sale channel"
+        : !hasFeaturePermission("override_discount") ? "Override Discount permission is required" : "";
+    const title = reason || "Override discount";
+    return '<button type="button" class="billing-discount-edit" data-discount-action="edit" data-rule-id="'+esc(entry.id)+'" aria-label="'+esc(title+" · "+entry.name)+'" title="'+esc(title)+'" '+(reason?'disabled':'')+'><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 16 12-12 4 4L8 20l-5 1zM14 6l4 4"/></svg></button>';
+}
+
+function renderBillingDiscountPicker(){
+    const list=document.getElementById("billingDiscountPickerList");
+    if(!list)return;
+    const selected=document.getElementById("billingDiscountSelect")?.value||"";
+    const rules=billingDiscountPickerRules();
+    list.innerHTML=rules.length?rules.map(entry=>{
+        const active=selected===entry.id;
+        const description=entry.description||entry.label.slice(entry.name.length).replace(/^\s*·\s*/,"");
+        return '<div class="billing-discount-picker-row'+(active?' is-selected':'')+'">'+
+            '<div class="billing-discount-rule-name"><strong>'+esc(entry.name)+'</strong>'+
+            (description?'<small>'+esc(description)+'</small>':'')+'</div>'+
+            (entry.rule?.kind==="discount"&&!entry.id.startsWith("marketing:")
+                ? renderBillingDiscountEditButton(entry)
+                : '<span class="billing-discount-picker-spacer" aria-hidden="true"></span>')+
+            '<button type="button" class="billing-discount-rule-apply" data-discount-action="apply" data-rule-id="'+esc(entry.id)+'" '+(entry.disabled?'disabled':'')+'>'+
+            (entry.disabled?esc(entry.actionLabel||"Unavailable"):(active?'Remove':'Apply'))+'</button></div>';
+    }).join(""):'<p class="billing-discount-empty">No discounts or deals configured.</p>';
+    if (!hasFeaturePermission("override_discount") && rules.some(entry => entry.rule?.kind === "discount" && !entry.id.startsWith("marketing:") && entry.rule.application_level !== "item" && !entry.disabled)) {
+        list.innerHTML = '<p class="billing-discount-edit-note">Override Discount permission is required to edit discount amounts.</p>' + list.innerHTML;
+    }
+    renderBillingChargePicker();
+    const b=getBillingBreakdown();
+    const channel=getSaleChannel(currentSaleChannelKey());
+    setText("billingDiscountBillChannel",channel?.label||orderType||"Sale channel");
+    setText("billingDiscountBillNumber",currentOpenOrderData?.order?.order_number||"Current bill");
+    const now=new Date();
+    setText("billingDiscountBillDate",now.toLocaleDateString("en-CA",{timeZone:POS_TIME_ZONE})+" | "+formatPOSTime(now));
+    setText("billingDiscountBillAmount",money(b.total));
+    setText("billingDiscountBillSubtotal",money(b.subtotal));
+    setText("billingDiscountBillTax",money(b.gst));
+    setText("billingDiscountBillDiscount","\u2212"+money(b.discount));
+    setText("billingDiscountBillCharge",money(b.serviceCharge));
+    setText("billingDiscountBillRounding",money(b.roundingAdjustment));
+    setText("billingDiscountBillTotal",money(b.total));
+    [["billingDiscountBillDiscountRow",b.discount],["billingDiscountBillChargeRow",b.serviceCharge],["billingDiscountBillRoundingRow",Math.abs(b.roundingAdjustment)]].forEach(pair=>{
+        const row=document.getElementById(pair[0]);if(row)row.hidden=!(pair[1]>0);
+    });
+    const items=document.getElementById("billingDiscountBillItems");
+    if(items)items.innerHTML=cart.length?cart.map(item=>'<div><span>'+esc(item.quantity)+' × '+esc(item.name)+'</span><strong>'+esc(money(Number(item.price||0)*Number(item.quantity||0)))+'</strong></div>').join(""):'<p>No items added.</p>';
+}
+
+function renderBillingChargePicker(){
+    const list=document.getElementById("billingChargePickerList");
+    const select=document.getElementById("billingChargeSelect");
+    if(!list||!select)return;
+    const options=Array.from(select.options||[]).filter(option=>option.value);
+    const visibleIds=new Set(options.map(option=>option.value));
+    const entries=options.map(option=>({id:option.value,rule:billingAdjustments.find(rule=>String(rule.id)===option.value),disabled:false}));
+    for(const rule of billingAdjustments){
+        if(rule.kind==="charge"&&rule.active!==false&&!visibleIds.has(String(rule.id)))
+            entries.push({id:String(rule.id),rule,disabled:true});
+    }
+    list.innerHTML=entries.length?entries.map(entry=>{
+        const rule=entry.rule||{}, active=select.value===entry.id;
+        const amount=rule.calculation==="percent"?`${Number(rule.value||0)}%`:money(rule.value);
+        const description=entry.disabled?`${amount} · Unavailable on this sale channel`:amount;
+        return '<div class="billing-discount-picker-row'+(active?' is-selected':'')+'">'+
+            '<div class="billing-discount-rule-name"><strong>'+esc(rule.name||"Charge")+'</strong><small>'+esc(description)+'</small></div>'+
+            '<span class="billing-discount-picker-spacer" aria-hidden="true"></span>'+
+            '<button type="button" class="billing-discount-rule-apply" data-charge-action="apply" data-rule-id="'+esc(entry.id)+'" '+(entry.disabled?'disabled':'')+'>'+
+            (entry.disabled?'Unavailable':active?'Remove':'Apply')+'</button></div>';
+    }).join(""):'<p class="billing-discount-empty">No charges configured.</p>';
+}
+
+function handleBillingChargePickerClick(event){
+    const button=event.target.closest("button[data-charge-action]");
+    if(!button||button.disabled)return;
+    const id=button.dataset.ruleId;
+    if(button.dataset.chargeAction==="edit"){
+        closeBillingAdjustmentsDialog();
+        openBillingAdjustmentModal(Number(id));
+        return;
+    }
+    const select=document.getElementById("billingChargeSelect");
+    if(!select||!Array.from(select.options||[]).some(option=>option.value===id&&!option.disabled))return;
+    select.value=select.value===id?"":id;
+    onBillingChargeRuleChanged();
+}
+
+function selectBillingDiscountPickerRule(id,toggle=false){
+    const select=document.getElementById("billingDiscountSelect");
+    if(!select)return false;
+    const option=Array.from(select.options).find(item=>item.value===id);
+    if(!option||option.disabled)return false;
+    select.value=toggle&&select.value===id?"":id;
+    onBillingDiscountRuleChanged();
+    return true;
+}
+
+function handleBillingDiscountPickerClick(event){
+    const button=event.target.closest("button[data-discount-action]");
+    if(!button||button.disabled)return;
+    const id=button.dataset.ruleId;
+    if(button.dataset.discountAction==="apply")selectBillingDiscountPickerRule(id,true);
+    else if(button.dataset.discountAction==="edit")openBillingDiscountOverrideEditor(id,button);
+}
+
+function openBillingDiscountOverrideEditor(id,trigger){
+    if(!hasFeaturePermission("override_discount"))return;
+    const rule=getSelectedBillingAdjustment(id);
+    const select=document.getElementById("billingDiscountSelect");
+    if(!rule||rule.kind!=="discount"||rule.application_level==="item"||!Array.from(select?.options||[]).some(o=>o.value===String(id)&&!o.disabled))return;
+    const dialog=document.getElementById("billingDiscountOverrideEditor");
+    if(!dialog)return;
+    const currentOverride=billingOverrideInputValue("discount");
+    const isSelected=select.value===String(id);
+    const mode=isSelected&&currentOverride!==""?(billingDiscountOverridePercent?"percent":"fixed"):(rule.calculation==="percent"?"percent":"fixed");
+    const value=isSelected&&currentOverride!==""?(billingDiscountOverridePercent?.percent??currentOverride):rule.value;
+    billingDiscountOverrideEditorState={id:String(id),mode,trigger};
+    document.getElementById("billingDiscountOverrideEditorName").textContent=rule.name||"Discount";
+    document.getElementById("billingDiscountOverrideEditorValue").value=String(value??0);
+    document.querySelectorAll('input[name="billingDiscountOverrideMode"]').forEach(input=>{input.checked=input.value===mode;});
+    document.getElementById("billingDiscountOverrideEditorError").hidden=true;
+    dialog.hidden=false;
+    updateBillingDiscountOverridePreview();
+    document.getElementById("billingDiscountOverrideEditorValue").focus();
+}
+
+function billingDiscountOverrideBase(){
+    const breakdown=getBillingBreakdown();
+    return Math.max(0,Number(breakdown.subtotal||0)-Number(breakdown.itemDiscount||0));
+}
+
+function updateBillingDiscountOverridePreview(){
+    const state=billingDiscountOverrideEditorState;
+    if(!state)return;
+    const input=document.getElementById("billingDiscountOverrideEditorValue");
+    const value=Number(input.value);
+    const base=billingDiscountOverrideBase();
+    const amount=state.mode==="percent"?base*value/100:value;
+    input.max=state.mode==="percent"?"100":"";
+    document.getElementById("billingDiscountOverrideEditorUnit").textContent=state.mode==="percent"?"Percentage (%)":"Amount (₹)";
+    document.getElementById("billingDiscountOverrideEditorPreview").textContent=Number.isFinite(amount)&&amount>=0?money(Math.min(base,amount)):"—";
+}
+
+function changeBillingDiscountOverrideMode(mode){
+    const state=billingDiscountOverrideEditorState;
+    if(!state||!["percent","fixed"].includes(mode)||state.mode===mode)return;
+    const input=document.getElementById("billingDiscountOverrideEditorValue");
+    const value=Number(input.value)||0, base=billingDiscountOverrideBase();
+    const amount=state.mode==="percent"?base*value/100:value;
+    state.mode=mode;
+    input.value=(mode==="percent"?(base?amount/base*100:0):amount).toFixed(2);
+    document.getElementById("billingDiscountOverrideEditorError").hidden=true;
+    updateBillingDiscountOverridePreview();
+}
+
+function closeBillingDiscountOverrideEditor(){
+    const state=billingDiscountOverrideEditorState;
+    const dialog=document.getElementById("billingDiscountOverrideEditor");
+    if(dialog)dialog.hidden=true;
+    billingDiscountOverrideEditorState=null;
+    if(state){
+        const trigger=state.trigger?.isConnected?state.trigger:document.querySelector('button[data-discount-action="edit"][data-rule-id="'+state.id+'"]');
+        trigger?.focus();
+    }
+}
+
+function applyBillingDiscountOverrideEditor(){
+    const state=billingDiscountOverrideEditorState;
+    if(!state||!hasFeaturePermission("override_discount"))return;
+    const select=document.getElementById("billingDiscountSelect");
+    const input=document.getElementById("billingDiscountOverride");
+    const editor=document.getElementById("billingDiscountOverrideEditorValue");
+    const error=document.getElementById("billingDiscountOverrideEditorError");
+    const value=Number(editor.value), base=billingDiscountOverrideBase();
+    const rule=getSelectedBillingAdjustment(state.id);
+    if(!select||!input||!rule||rule.kind!=="discount"||rule.application_level==="item"||!Array.from(select.options).some(o=>o.value===state.id&&!o.disabled))return;
+    if(editor.value.trim()===""||!Number.isFinite(value)||value<0||(state.mode==="percent"&&value>100)||(state.mode==="fixed"&&base>0&&value>base)){
+        error.textContent=state.mode==="percent"?"Enter a percentage between 0 and 100.":"Enter a non-negative amount within the bill subtotal.";
+        error.hidden=false;return;
+    }
+    const oldId=select.value;
+    select.value=state.id;
+    billingDiscountOverridePercent=state.mode==="percent"?{ruleId:state.id,percent:value}:null;
+    input.value=(state.mode==="percent"?base*value/100:value).toFixed(2);
+    if(oldId!==state.id){const reason=document.getElementById("billingDiscountReason");if(reason)reason.value="";}
+    onBillingDiscountOverrideChanged();
+    closeBillingDiscountOverrideEditor();
+}
+
+function updateBillingVoucherButton(){
+    const input=document.getElementById("billingDiscountVoucher");
+    const button=document.getElementById("billingVoucherApply");
+    const message=document.getElementById("billingVoucherMessage");
+    if(button)button.disabled=!String(input?.value||"").trim();
+    if(message){message.hidden=true;message.textContent="";}
+}
+
+function applyBillingVoucher(){
+    const input=document.getElementById("billingDiscountVoucher");
+    const message=document.getElementById("billingVoucherMessage");
+    const value=String(input?.value||"").trim().toLocaleLowerCase();
+    if(!value)return;
+    const matches=billingDiscountPickerRules().filter(entry=>[entry.name,entry.rule?.code,entry.rule?.voucherCode].some(name=>String(name||"").trim().toLocaleLowerCase()===value));
+    const error=matches.length===0?"No matching discount or deal found.":matches.length>1?"Multiple matches found. Choose one from the list.":matches[0].disabled?"This deal is currently unavailable.":"";
+    if(error){if(message){message.textContent=error;message.hidden=false;}return;}
+    if(selectBillingDiscountPickerRule(matches[0].id)){
+        if(input)input.value="";
+        updateBillingVoucherButton();
+    }
+}
+
+function checkoutFromBillingDiscounts(){
+    const button=document.getElementById("billingDiscountCheckoutButton");
+    if(button?.disabled)return;
+    if(!validateBillingDiscountReason(getBillingBreakdown(),"discount-checkout"))return;
+    commitBillingDiscountSelectionSnapshot();
+    if(tableViewItemEditorState?.mode==="discount")return saveTableViewDiscountEditor(true);
+    closeBillingAdjustmentsDialog();
+    openPayment();
+}
+
 function openBillingAdjustmentsDialog(){
     configureBillingOverrideInputs();
     billingDiscountSelectionSnapshot=readBillingDiscountSelectionSnapshot();
     updateBillingAdjustmentSummary();
     const dialog=document.getElementById("billingAdjustmentsDialog");
     if(dialog)dialog.style.display="flex";
+    renderBillingDiscountPicker();updateBillingVoucherButton();
 }
 
-function closeBillingAdjustmentsDialog(){
+function closeBillingAdjustmentsDialog(options={}){
+    const tableEdit=tableViewItemEditorState?.mode==="discount"?tableViewItemEditorState:null;
+    if(tableEdit?.saving&&!options.keepTableViewDraft)return;
     if(billingDiscountReasonPromptContext)cancelBillingDiscountReasonPrompt();
     document.getElementById("billingAdjustmentsDialog")?.style.setProperty("display","none");
+    if(tableEdit&&!options.keepTableViewDraft)restoreTableViewItemEditorDraft();
 }
 
 function readBillingDiscountSelectionSnapshot(){
@@ -9269,6 +10119,7 @@ function readBillingDiscountSelectionSnapshot(){
 function commitBillingDiscountSelectionSnapshot(){billingDiscountSelectionSnapshot=readBillingDiscountSelectionSnapshot();}
 
 function onBillingDiscountRuleChanged(){
+    billingDiscountOverridePercent=null;
     const previous=billingDiscountSelectionSnapshot||readBillingDiscountSelectionSnapshot();
     const select=document.getElementById("billingDiscountSelect");
     const nextId=select?.value||"";
@@ -9345,7 +10196,9 @@ function confirmBillingDiscountReasonPrompt(){
     updateBillingAdjustmentSummary();
     commitBillingDiscountSelectionSnapshot();
     if(context.type==="apply"){
-        document.getElementById("billingAdjustmentsDialog")?.style.setProperty("display","none");
+        applyBillingAdjustmentsDialog();
+    }else if(context.type==="discount-checkout"){
+        checkoutFromBillingDiscounts();
     }else if(context.type==="save"){
         showProfileToast("Discount reason saved. Click Save again to continue.");
     }
@@ -9377,10 +10230,12 @@ function applyBillingAdjustmentsDialog(){
     const breakdown=getBillingBreakdown();
     if(!validateBillingDiscountReason(breakdown,"apply"))return;
     commitBillingDiscountSelectionSnapshot();
+    if(tableViewItemEditorState?.mode==="discount")return saveTableViewDiscountEditor();
     closeBillingAdjustmentsDialog();
 }
 
 function clearBillingAdjustmentsDialog(){
+    billingDiscountOverridePercent=null;
     if(billingDiscountReasonPromptContext){
         billingDiscountReasonPromptContext=null;
         document.getElementById("billingDiscountReasonPrompt")?.style.setProperty("display","none");
@@ -9439,20 +10294,23 @@ function updateBillingAdjustmentSummary(){
         const blocked=Boolean(selectedDeal&&(unavailableReason||!eligibility?.eligible));
         applyButton.disabled=blocked;
         applyButton.title=blocked?helpText:"";
-        applyButton.textContent=blocked?"Add required items first":"Apply";
+        const tableDiscount=tableViewItemEditorState?.mode==="discount";
+        applyButton.textContent=blocked?"Add required items first":tableDiscount?"Save changes":"Save to Cart";
+        const checkout=document.getElementById("billingDiscountCheckoutButton");if(checkout)checkout.disabled=blocked||(tableDiscount&&!canCheckoutTableViewDiscountOrder());
     }
     setText("billingAdjustmentDialogTotal",`Order total: ${money(currentBreakdown.total)}`);
+    if(document.getElementById("billingAdjustmentsDialog")?.style.display==="flex")renderBillingDiscountPicker();
 }
 
 
-async function editOpenOrder(orderId) {
+async function editOpenOrder(orderId, options = {}) {
     try {
         const data = await api(`/orders/${orderId}`);
         const status=String(data.order?.status||"").toLowerCase();
         const isClosed=status==='completed';
         const canEditClosed=isClosed&&(data.order?.bill_printed_at?hasPermission('orders','edit_after_print'):hasPermission('orders','edit_closed'));
         const canEditActive=!isClosed&&status!=='cancelled'&&(hasPermission('orders','edit_open')||hasPermission('orders','edit'));
-        if(status==='cancelled'||(isClosed&&!canEditClosed)||(!isClosed&&!canEditActive))return alert(isClosed?'You do not have permission to edit this closed bill.':'You do not have permission to edit this open order.');
+        if(status==='cancelled'||(isClosed&&!canEditClosed)||(!isClosed&&!canEditActive)){ alert(isClosed?'You do not have permission to edit this closed bill.':'You do not have permission to edit this open order.'); return false; }
         currentOpenOrderId = orderId;
         currentOpenOrderData = data;
         cartItemCancellationReasons = [];
@@ -9474,13 +10332,9 @@ async function editOpenOrder(orderId) {
         }));
         orderType = data.order.order_type || "Dine-in";
         currentBillingPOSModuleKey = data.order.table_number ? "tableView" : "newOrder";
-        setOrderType(orderType, true);
-        if (getSaleChannel(data.order.sales_channel_key)?.orderType === orderType) {
-            selectedPOSChannelKey=data.order.sales_channel_key;
-            renderBillingSaleChannelOptions();
-            renderBillingAdjustmentSelectors();
-            await loadMenu();
-        }
+        selectedPOSChannelKey = getStoredOrderSaleChannelKey(data.order);
+        setOrderType(orderType, true, false);
+        if (selectedPOSChannelKey) await loadMenu();
         const table = document.getElementById("tableNumber");
         if (table) table.value = data.order.table_number || "";
         setBillingPaxForTable(data.order.table_number, data.order.pax || 1);
@@ -9498,9 +10352,11 @@ async function editOpenOrder(orderId) {
         updateCart();
         const saveButton=document.getElementById('saveOrderBtn');if(saveButton)saveButton.textContent=status==='completed'?'💾 Save Bill Changes':'💾 Save Order';
         const orderBadge=document.getElementById('billingOrderState');if(orderBadge)orderBadge.textContent=status==='completed'?(data.order.bill_printed_at?'Editing printed bill':'Editing closed bill'):'Editing open order';
-        showPage("new-order");
+        if (!options.stayOnTableView) showPage("new-order");
+        return true;
     } catch(e) {
         alert("Unable to edit open order: "+e.message);
+        return false;
     }
 }
 
@@ -13002,9 +13858,161 @@ async function downloadAdvancedReport(reportType){
 async function loadDeploymentChecks(){try{const r=await api('/system/deployment-check');const box=document.getElementById('deploymentChecks');box.innerHTML=r.checks.map(c=>`<div class="deployment-check ${c.ok?'ok':'bad'}"><span>${c.ok?'✅':'⚠️'}</span><div><b>${esc(c.label)}</b><br><small>${esc(c.detail|| (c.ok?'Ready':'Needs attention'))}</small></div></div>`).join('');}catch(e){document.getElementById('deploymentChecks').textContent=e.message;}}
 function downloadEnvTemplate(){const text=`NODE_ENV=production\nPORT=3000\nDATABASE_URL=postgresql://USER:PASSWORD@HOST:5432/DATABASE\nDATABASE_SSL_CA=\nDB_POOL_MAX=2\nCORS_ALLOWED_ORIGINS=https://your-pos-domain.example\nVAPID_PUBLIC_KEY=\nVAPID_PRIVATE_KEY=\nVAPID_SUBJECT=mailto:admin@example.com\nSUPPORT_USERNAME=\nSUPPORT_PASSWORD=\nPUBLIC_BUSINESS_REGISTRATION_ENABLED=false\n`;const blob=new Blob([text],{type:'text/plain'}),a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='.env.example';document.body.appendChild(a);a.click();a.remove();URL.revokeObjectURL(a.href);}
 
+let qrFeedbackDetailsPage = 1;
+let qrFeedbackDetailsHasMore = false;
+let qrFeedbackDetailsLoaded = false;
+let qrFeedbackDashboardRequestPending = false;
+
+function toggleQrFeedbackCustomDates() {
+    const range = document.getElementById("qrFeedbackRange")?.value || "month";
+    const custom = document.getElementById("qrFeedbackCustomDates");
+    if (custom) custom.hidden = range !== "custom";
+}
+
+function qrFeedbackReportUrl(view = "summary", page = 1) {
+    const params = new URLSearchParams();
+    const range = document.getElementById("qrFeedbackRange")?.value || "month";
+    params.set("range", range);
+    if (range === "custom") {
+        params.set("from", document.getElementById("qrFeedbackFrom")?.value || "");
+        params.set("to", document.getElementById("qrFeedbackTo")?.value || "");
+    }
+    if (view === "details") {
+        params.set("view", "details");
+        params.set("page", String(Math.max(1, Number(page) || 1)));
+    }
+    return `/reports/qr-feedback?${params.toString()}`;
+}
+
+function renderQrFeedbackSummary(data) {
+    const metrics = document.getElementById("qrFeedbackDashboardMetrics");
+    const ratingBox = document.getElementById("qrFeedbackRatingBreakdown");
+    const topicsBox = document.getElementById("qrFeedbackTopics");
+    const count = Math.max(0, Number(data?.responseCount) || 0);
+    const average = Math.max(0, Number(data?.averageRating) || 0);
+    const positiveRate = Math.max(0, Math.min(100, Number(data?.positiveRate) || 0));
+    if (metrics) metrics.innerHTML = `<div class="qr-feedback-metric"><span>Responses</span><strong>${count.toLocaleString()}</strong></div><div class="qr-feedback-metric"><span>Average rating</span><strong>${average.toFixed(1)} <small>/ 5</small></strong></div><div class="qr-feedback-metric"><span>4–5 star share</span><strong>${positiveRate}%</strong></div>`;
+
+    const distribution = Array.isArray(data?.ratingDistribution) ? data.ratingDistribution : [];
+    const maxRatingCount = Math.max(1, ...distribution.map((row) => Number(row.count) || 0));
+    if (ratingBox) ratingBox.innerHTML = count
+        ? [5, 4, 3, 2, 1].map((rating) => {
+            const row = distribution.find((entry) => Number(entry.rating) === rating) || {};
+            const ratingCount = Math.max(0, Number(row.count) || 0);
+            const width = Math.round(ratingCount / maxRatingCount * 100);
+            return `<div class="qr-feedback-rating-row"><span>${rating} ★</span><span class="qr-feedback-bar"><i style="width:${width}%"></i></span><strong>${ratingCount}</strong></div>`;
+        }).join("")
+        : '<p>No customer feedback in this date range yet.</p>';
+
+    const categories = Array.isArray(data?.categories) ? data.categories : [];
+    const maxMentions = Math.max(1, ...categories.map((row) => Number(row.mentions) || 0));
+    const labels = { food: "Food", service: "Service", waiting_time: "Waiting time", order_accuracy: "Order accuracy", ambience: "Ambience", value: "Value" };
+    if (topicsBox) topicsBox.innerHTML = categories.length
+        ? categories.map((row) => {
+            const mentions = Math.max(0, Number(row.mentions) || 0);
+            const width = Math.round(mentions / maxMentions * 100);
+            const key = String(row.category || "");
+            return `<div class="qr-feedback-topic-row"><span>${esc(labels[key] || key)}</span><span class="qr-feedback-bar"><i style="width:${width}%"></i></span><strong>${mentions}</strong></div>`;
+        }).join("")
+        : '<p>No topic categories were selected in this period.</p>';
+}
+
+async function loadQrFeedbackDashboard(options = {}) {
+    const panel = document.getElementById("qrFeedbackDashboard");
+    if (!panel || !currentUser || !hasPermission("reports", "view")) {
+        if (panel) panel.hidden = true;
+        return;
+    }
+    panel.hidden = false;
+    if (qrFeedbackDashboardRequestPending) return;
+    const status = document.getElementById("qrFeedbackDashboardStatus");
+    const button = panel.querySelector(".qr-feedback-dashboard-actions button");
+    const reloadDetails = !document.getElementById("qrFeedbackDetails")?.hidden && qrFeedbackDetailsLoaded;
+    qrFeedbackDashboardRequestPending = true;
+    if (button) button.disabled = true;
+    if (status) status.textContent = "Loading feedback summary…";
+    try {
+        const data = await api(qrFeedbackReportUrl());
+        renderQrFeedbackSummary(data);
+        const from = String(data.from || "");
+        const to = String(data.to || "");
+        if (status) status.textContent = `Showing ${from}${from && to && from !== to ? ` to ${to}` : ""} · Updated ${new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
+        qrFeedbackDetailsPage = 1;
+        qrFeedbackDetailsLoaded = false;
+        if (reloadDetails) await loadQrFeedbackDetails(1, true);
+    } catch (error) {
+        if (status) status.textContent = error.message || "Could not load QR order feedback.";
+    } finally {
+        qrFeedbackDashboardRequestPending = false;
+        if (button) button.disabled = false;
+    }
+}
+
+async function loadQrFeedbackDetails(page = 1, quiet = false) {
+    const entries = document.getElementById("qrFeedbackEntries");
+    const status = document.getElementById("qrFeedbackDashboardStatus");
+    const previous = document.getElementById("qrFeedbackPrevious");
+    const next = document.getElementById("qrFeedbackNext");
+    const pageLabel = document.getElementById("qrFeedbackPageLabel");
+    const requestedPage = Math.max(1, Number(page) || 1);
+    if (!entries) return;
+    if (!quiet) entries.innerHTML = "<p>Loading feedback entries…</p>";
+    if (previous) previous.disabled = true;
+    if (next) next.disabled = true;
+    try {
+        const data = await api(qrFeedbackReportUrl("details", requestedPage));
+        const rows = Array.isArray(data.feedback) ? data.feedback : [];
+        qrFeedbackDetailsPage = Number(data.page) || requestedPage;
+        qrFeedbackDetailsHasMore = data.hasMore === true;
+        qrFeedbackDetailsLoaded = true;
+        entries.innerHTML = rows.length ? rows.map((row) => {
+            const tags = (Array.isArray(row.categories) ? row.categories : []).map((key) => esc(({ food: "Food", service: "Service", waiting_time: "Waiting time", order_accuracy: "Order accuracy", ambience: "Ambience", value: "Value" })[key] || key)).join(" · ");
+            const when = row.created_at ? new Date(row.created_at).toLocaleString() : "";
+            const comment = String(row.comment || "").trim();
+            const followUp = String(row.follow_up || "").trim();
+            const orderLabel = row.order_number || ("Order #" + row.order_id);
+            const rating = Math.max(0, Math.min(5, Number(row.rating) || 0));
+            const tagsHtml = tags ? '<p class="qr-feedback-entry-tags">' + tags + '</p>' : "";
+            const commentHtml = comment ? '<p class="qr-feedback-entry-comment">' + esc(comment) + '</p>' : '<p class="qr-feedback-entry-muted">No written comment.</p>';
+            const followUpHtml = followUp ? '<p class="qr-feedback-entry-followup"><strong>Follow-up:</strong> ' + esc(followUp) + '</p>' : "";
+            return '<article class="qr-feedback-entry"><header><strong>' + esc(orderLabel) + '</strong><span>' + rating + ' ★</span><time>' + esc(when) + '</time></header>' + tagsHtml + commentHtml + followUpHtml + '</article>';
+        }).join("") : '<p class="qr-feedback-empty">No customer feedback for this date range.</p>';
+        if (previous) previous.disabled = qrFeedbackDetailsPage <= 1;
+        if (next) next.disabled = !qrFeedbackDetailsHasMore;
+        if (pageLabel) pageLabel.textContent = `Page ${qrFeedbackDetailsPage}`;
+    } catch (error) {
+        entries.innerHTML = `<p class="qr-feedback-empty">${esc(error.message || "Could not load feedback entries.")}</p>`;
+        if (status) status.textContent = "Feedback entries could not be loaded. Try Refresh.";
+    }
+}
+
+function toggleQrFeedbackDetails() {
+    const panel = document.getElementById("qrFeedbackDetails");
+    const button = document.getElementById("qrFeedbackDetailsToggle");
+    if (!panel || !button) return;
+    panel.hidden = !panel.hidden;
+    button.setAttribute("aria-expanded", String(!panel.hidden));
+    button.textContent = panel.hidden ? "Show feedback" : "Hide feedback";
+    if (!panel.hidden && !qrFeedbackDetailsLoaded) loadQrFeedbackDetails(1);
+}
+
+function refreshQrFeedbackDashboard() {
+    toggleQrFeedbackCustomDates();
+    if (document.getElementById("qrFeedbackRange")?.value === "custom") {
+        const from = document.getElementById("qrFeedbackFrom")?.value;
+        const to = document.getElementById("qrFeedbackTo")?.value;
+        const status = document.getElementById("qrFeedbackDashboardStatus");
+        if (!from || !to) {
+            if (status) status.textContent = "Choose both start and end dates for a custom range.";
+            return;
+        }
+    }
+    loadQrFeedbackDashboard();
+}
+
 // Keep all sales widgets exclusively on Dashboard and Reports by loading new pages only through their own hooks.
 const baseShowPage = showPage;
-showPage = function(pageName){ const requestedPage=pageName==='loyalty'?'marketing':pageName; baseShowPage(pageName); if(!currentUser)return; switch(requestedPage){case 'expenses':loadExpenses();break;case 'reports':showSalesReportView('overview');loadOrderCategoryReports();break;case 'advanced-reports':loadAdvancedReports();break;case 'marketing':loadMarketingDeals();loadMarketingPushCampaigns();loadBillingAdjustments();if(hasPermission('loyalty','view'))loadLoyaltySettings();break;case 'new-order':loadMarketingDeals();loadBillingAdjustments();break;} };
+showPage = function(pageName){ const requestedPage=pageName==='loyalty'?'marketing':pageName; baseShowPage(pageName); if(!currentUser)return; switch(requestedPage){case 'dashboard':loadQrFeedbackDashboard();loadQrMenuAnalyticsDashboard();break;case 'expenses':loadExpenses();break;case 'reports':showSalesReportView('overview');loadOrderCategoryReports();break;case 'advanced-reports':loadAdvancedReports();break;case 'marketing':loadMarketingDeals();loadMarketingPushCampaigns();loadBillingAdjustments();if(hasPermission('loyalty','view'))loadLoyaltySettings();break;case 'new-order':loadMarketingDeals();loadBillingAdjustments();break;} };
 
 function setupDesktopWindowChrome(){
     const desktop=window.cafePOSDesktop;

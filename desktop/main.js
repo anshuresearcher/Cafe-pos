@@ -17,12 +17,15 @@ let mainWindow = null;
 let settingsWindow = null;
 let activeBluetoothSelection = null;
 let activeHindiSpeechProcess = null;
+let nativeHindiSpeechQueue = Promise.resolve();
+let nativeHindiSpeechGeneration = 0;
 let receiptPrintWindow = null;
 let receiptPrintWindowReady = null;
 let receiptPrintQueue = Promise.resolve();
 let receiptPrinterCache = { expiresAt: 0, printers: [], pending: null };
 const recentOrderNotificationKeys = new Map();
 const activeOrderNotifications = new Set();
+const activeTableServiceNotifications = new Set();
 
 function normalizeApiServer(value) {
     const raw = String(value || "").trim().replace(/\/+$/, "");
@@ -330,6 +333,65 @@ try {
         });
         activeHindiSpeechProcess = child;
     });
+}
+
+function queueNativeTableServiceSpeech(event, text) {
+    const generation = nativeHindiSpeechGeneration;
+    nativeHindiSpeechQueue = nativeHindiSpeechQueue.catch(() => {}).then(() => {
+        if (generation !== nativeHindiSpeechGeneration) return null;
+        return speakWindowsHindiAlert(event, text);
+    }).catch(error => {
+        console.warn("Windows Hindi table-service voice failed:", error.message);
+        return null;
+    });
+}
+
+function showMinimizedTableServiceAlert(event, payload = {}) {
+    const window = requireMainWindow(event);
+    if (!window.isMinimized()) return { handled: false, minimized: false };
+    const requestType = String(payload.requestType || "");
+    if (requestType !== "clean_table" && requestType !== "call_waiter") return { handled: false, minimized: true };
+    const table = String(payload.tableNumber || "").replace(/[\r\n\0]/g, " ").trim().slice(0, 60) || "—";
+    const clean = requestType === "clean_table";
+    const message = clean
+        ? `टेबल नंबर ${table} को साफ़ कर दीजिए।`
+        : `टेबल नंबर ${table} पर वेटर को बुलाया जा रहा है।`;
+    let shown = false;
+    if (payload.notification === true && Notification.isSupported()) {
+        const notification = new Notification({
+            title: "टेबल सेवा का अनुरोध",
+            body: message,
+            icon: path.join(__dirname, "assets", "cafe-pilot-icon.png"),
+            silent: true
+        });
+        const record = { notification, timer: null };
+        const release = () => {
+            activeTableServiceNotifications.delete(record);
+            if (record.timer) clearTimeout(record.timer);
+        };
+        notification.once("click", () => {
+            release();
+            if (mainWindow && !mainWindow.isDestroyed()) {
+                if (mainWindow.isMinimized()) mainWindow.restore();
+                mainWindow.show();
+                mainWindow.focus();
+            }
+        });
+        notification.once("close", release);
+        activeTableServiceNotifications.add(record);
+        notification.show();
+        record.timer = setTimeout(release, 2 * 60 * 1000);
+        record.timer.unref?.();
+        shown = true;
+    }
+    if (payload.sound === true) {
+        try {
+            shell.beep();
+            setTimeout(() => { try { shell.beep(); } catch (_) {} }, 180);
+        } catch (error) { console.warn("Windows table-service buzzer failed:", error.message); }
+    }
+    if (payload.voice === true) queueNativeTableServiceSpeech(event, message);
+    return { handled: true, shown, minimized: true };
 }
 
 function handleBluetoothDeviceSelection(window, event, deviceList, callback) {
@@ -704,6 +766,13 @@ ipcMain.handle("desktop:notify-incoming-order", (event, payload) => {
         return { success: false, shown: false, error: error.message || "Could not show the Windows notification." };
     }
 });
+ipcMain.handle("desktop:notify-table-service-alert", (event, payload) => {
+    try { return showMinimizedTableServiceAlert(event, payload); }
+    catch (error) {
+        console.warn("Could not show Windows table-service alert:", error.message);
+        return { handled: false, shown: false, error: error.message || "Could not show the table-service alert." };
+    }
+});
 ipcMain.handle("desktop:open-server-settings", event => {
     requireMainWindow(event);
     openServerSettings();
@@ -731,6 +800,7 @@ ipcMain.handle("desktop:speak-hindi-alert", async (event, text) => {
 });
 ipcMain.on("desktop:cancel-hindi-alert", event => {
     if (!mainWindow || event.sender !== mainWindow.webContents) return;
+    nativeHindiSpeechGeneration++;
     if (activeHindiSpeechProcess) {
         activeHindiSpeechProcess.kill();
         activeHindiSpeechProcess = null;
